@@ -32,16 +32,17 @@ runtime/
 - The original file is mmapped read-only. Typed text goes into one append-only *add* buffer per document. Nothing else is allocated per edit.
 - The document is a list of pieces `{source: original|add, start, len}`. v1 keeps them in a flat array. Switch to a balanced tree of pieces only if benchmarks on large files show the flat array is slow.
 - A **line-start index** is cached and updated incrementally on edit.
+- The file's final newline is not stored in the piece table; the buffer keeps it as a flag (vim's `eol`), so a file with and without one round-trips unchanged. `:w` writes a temporary file next to the target and renames it over it, following symlinks.
 - **Undo** saves a copy of the piece list per undo step (one insert-mode session = one step, like vim). Redo is a second stack. The add buffer is never compacted while the file is open.
 - "No clutter": a document owns exactly two text stores (the mmap and the add buffer) plus its piece list. Closing the document frees all three. Nothing is ever written to disk except on `:w`. No swap files in v1.
-- **Positions are byte offsets** into the UTF-8 document. Cursor movement steps by grapheme cluster. Screen columns come from a precomputed display-width table (East Asian wide characters, zero-width combining marks, emoji). Invalid UTF-8 is shown as `�`, and the original bytes are kept and saved unchanged.
+- **Positions are byte offsets** into the UTF-8 document. Cursor movement steps by grapheme cluster. Screen columns come from a precomputed display-width table (East Asian wide characters, zero-width combining marks, emoji). Grapheme and width tables are generated from the Unicode Character Database by `zig build gen-unicode` (`tools/gen_unicode.zig`) and checked in. Invalid UTF-8 is shown as `�`, and the original bytes are kept and saved unchanged.
 - Tree-sitter reads the document through `TSInput.read`, a callback over the pieces, so the text is never flattened into one string.
 
 ## 2. Vim engine
 
 - **Key parser.** One `Pending` struct `{count, register, operator, operator_count, partial_keys}`. Each key either moves this state forward, completes a `Command`, or cancels. Counts multiply (`2d3w` = delete 6 words).
-- **Motions** are plain functions: `fn(buf: *const Buffer, pos: usize, count: u32) ?Range`. `Range = {start, end, kind: .charwise|.linewise|.blockwise, inclusive: bool}`. A table maps keys to motion functions.
-- **Operators** take a `Range` and the target register: `fn(ctx: *Editor, range: Range, reg: Register) void`.
+- **Motions** are plain functions: `fn(buf: *Buffer, cur: Cursor, args: Args) !?Range`. `Cursor = {pos, want}` carries the column `j`/`k` aim for; `Args = {count, has_count, op}` says whether a count was typed and whether an operator is pending (`w` stops at end of line under an operator). `Range = {start, end, kind: .charwise|.linewise, inclusive: bool}`; `.blockwise` arrives with visual-block. Motions take `*Buffer` because reading a line may copy it into the buffer's scratch space. A table maps keys to motion functions.
+- **Operators** take a `Range` and return the new cursor: `fn(buf: *Buffer, range: Range) !usize`. The target register is added with registers in M3.
 - **Text objects** (`iw`, `a(`, `i"`, and so on) return a `Range` the same way motions do. Tree-sitter text objects (`af`/`if`, `ac`/`ic` and so on) go in M4 and use the same interface.
 - **Dot-repeat** replays the last change `Command` plus the text typed in insert mode, not raw keystrokes.
 - **Registers:** unnamed, `0`–`9`, `a`–`z` (uppercase appends), `_`, `+`/`*` for the system clipboard (OSC 52 when running over SSH, `wl-copy` locally).

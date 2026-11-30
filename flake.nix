@@ -27,7 +27,9 @@
           pkgs.zls_0_17
           pkgs.pkg-config
           pkgs.tree-sitter
+          pkgs.hyperfine
         ];
+        UCD = "${pkgs.unicode-character-database}/share/unicode";
       };
     };
 }

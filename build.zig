@@ -31,4 +31,29 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = mod });
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+
+    const gen_step = b.step("gen-unicode", "Regenerate Unicode tables (-Ducd=path)");
+    if (b.option([]const u8, "ucd", "Unicode Character Database directory")) |ucd| {
+        const gen = b.addExecutable(.{
+            .name = "gen_unicode",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/gen_unicode.zig"),
+                .target = b.graph.host,
+                .imports = &.{.{
+                    .name = "unicode_props",
+                    .module = b.createModule(.{ .root_source_file = b.path("src/buffer/unicode_props.zig") }),
+                }},
+            }),
+        });
+        const update = b.addUpdateSourceFiles();
+        for ([_][2][]const u8{
+            .{ "tables", "src/buffer/unicode_tables.zig" },
+            .{ "tests", "src/buffer/grapheme_test_data.zig" },
+        }) |job| {
+            const run = b.addRunArtifact(gen);
+            run.addArgs(&.{ ucd, job[0] });
+            update.addCopyFileToSource(run.captureStdOut(.{}), job[1]);
+        }
+        gen_step.dependOn(&update.step);
+    }
 }

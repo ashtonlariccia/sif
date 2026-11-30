@@ -5,10 +5,10 @@ Ashton curates this list. Claude Code implements **only** `[x]` items. To propos
 The list below is a starting draft of common vim commands, all unchecked. Check what you want, and delete what you don't.
 
 ## Movement
-- [ ] `h j k l`
-- [ ] `w b e ge` / `W B E gE`
-- [ ] `0 ^ $ g_`
-- [ ] `gg G` / `{count}G`
+- [x] `h j k l`
+- [x] `w b e ge` / `W B E gE`
+- [x] `0 ^ $ g_`
+- [x] `gg G` / `{count}G`
 - [ ] `f F t T ; ,`
 - [ ] `{ }` (paragraph)
 - [ ] `%` (matching bracket)
@@ -20,8 +20,10 @@ The list below is a starting draft of common vim commands, all unchecked. Check 
 - [ ] `<C-o> <C-i>` (jumplist)
 
 ## Operators
-- [ ] `d c y`
-- [ ] `dd cc yy` / `D C Y`
+- [x] `d`
+- [ ] `c y`
+- [x] `dd`
+- [ ] `cc yy` / `D C Y`
 - [ ] `> < =`
 - [ ] `gu gU g~ ~`
 - [ ] `x X s S r R`
@@ -37,7 +39,7 @@ The list below is a starting draft of common vim commands, all unchecked. Check 
 - [ ] tree-sitter: `if af` (function), `ic ac` (class), `ia aa` (argument), `]f [f` jumps — *borrowed behavior, vim-style keys*
 
 ## Insert entry
-- [ ] `i a I A o O`
+- [x] `i a I A o O`
 - [ ] `gi`
 - [ ] insert-mode: `<C-w> <C-u> <C-h>`, `<C-r>{reg}`, `<C-n> <C-p>` (completion)
 
@@ -54,7 +56,7 @@ The list below is a starting draft of common vim commands, all unchecked. Check 
 - [ ] `<C-a> <C-x>`
 
 ## Command line
-- [ ] `:w :q :wq :x :q! :e {file}`
+- [x] `:w :q :wq :x :q! :e {file}`
 - [ ] `:{n}` (goto line)
 - [ ] `:s` / `:%s` substitute
 - [ ] `:noh`

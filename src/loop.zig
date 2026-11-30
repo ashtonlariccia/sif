@@ -5,9 +5,14 @@ const tty = @import("term/tty.zig");
 const input = @import("term/input.zig");
 const Grid = @import("render/grid.zig").Grid;
 const diff = @import("render/diff.zig").diff;
+const view = @import("render/view.zig");
+const Editor = @import("editor.zig").Editor;
 const defaults = @import("defaults.zig");
 
-pub fn run(gpa: Allocator, term: *const tty.Tty) !void {
+const sync_begin = "\x1b[?2026h\x1b[?25l";
+const sync_end = "\x1b[?25h\x1b[?2026l";
+
+pub fn run(gpa: Allocator, term: *const tty.Tty, ed: *Editor) !void {
     var mask = linux.sigemptyset();
     for ([_]linux.SIG{ .WINCH, .TERM, .HUP, .INT }) |sig| linux.sigaddset(&mask, sig);
     _ = try tty.check(linux.sigprocmask(linux.SIG.BLOCK, &mask, null));
@@ -16,26 +21,29 @@ pub fn run(gpa: Allocator, term: *const tty.Tty) !void {
 
     const size = try tty.size();
     var prev = try Grid.init(gpa, size.width, size.height);
-    defer prev.deinit(gpa);
+    defer prev.deinit();
     var next = try Grid.init(gpa, size.width, size.height);
-    defer next.deinit(gpa);
+    defer next.deinit();
     var frame = std.heap.ArenaAllocator.init(gpa);
     defer frame.deinit();
 
     var pending: [256]u8 = undefined;
     var pending_len: usize = 0;
-    var last_key: ?input.Key = null;
     var dirty = true;
     var full = true;
 
     while (true) {
         if (dirty) {
             next.clear();
-            drawTestScreen(&next, term.kitty, last_key);
+            const cursor = try view.draw(ed, &next);
             var out: std.Io.Writer.Allocating = .init(frame.allocator());
-            try diff(&out.writer, &prev, &next, full);
+            const w = &out.writer;
+            try w.writeAll(sync_begin);
+            try diff(w, &prev, &next, full);
+            try w.print("\x1b[{d};{d}H\x1b[{c} q", .{ cursor.y + 1, cursor.x + 1, @as(u8, if (cursor.bar) '6' else '2') });
+            try w.writeAll(sync_end);
             try tty.write(out.written());
-            @memcpy(prev.cells, next.cells);
+            std.mem.swap(Grid, &prev, &next);
             _ = frame.reset(.retain_capacity);
             dirty = false;
             full = false;
@@ -51,7 +59,7 @@ pub fn run(gpa: Allocator, term: *const tty.Tty) !void {
         var start: usize = 0;
         if (try tty.check(rc) == 0) {
             // A partial sequence timed out, so its leading ESC was the Esc key.
-            last_key = .{ .code = .esc };
+            try ed.handleKey(.{ .code = .esc });
             dirty = true;
             start = 1;
         }
@@ -61,8 +69,8 @@ pub fn run(gpa: Allocator, term: *const tty.Tty) !void {
             _ = try tty.check(linux.read(sig_fd, @ptrCast(&info), @sizeOf(linux.signalfd_siginfo)));
             if (info.signo != @backingInt(linux.SIG.WINCH)) return;
             const s = try tty.size();
-            try prev.resize(gpa, s.width, s.height);
-            try next.resize(gpa, s.width, s.height);
+            try prev.resize(s.width, s.height);
+            try next.resize(s.width, s.height);
             dirty = true;
             full = true;
         }
@@ -82,8 +90,8 @@ pub fn run(gpa: Allocator, term: *const tty.Tty) !void {
                 .skip => |n| i += n,
                 .key => |k| {
                     i += k.len;
-                    if (k.key.code == .char and k.key.code.char == 'q' and k.key.mods == input.Mods{}) return;
-                    last_key = k.key;
+                    try ed.handleKey(k.key);
+                    if (ed.quit) return;
                     dirty = true;
                 },
             }
@@ -91,43 +99,4 @@ pub fn run(gpa: Allocator, term: *const tty.Tty) !void {
         std.mem.copyForwards(u8, &pending, pending[i..pending_len]);
         pending_len -= i;
     }
-}
-
-fn drawTestScreen(g: *Grid, kitty: bool, last_key: ?input.Key) void {
-    if (g.width < 2 or g.height < 2) return;
-    const frame_style: @import("render/grid.zig").Style = .{ .fg = .{ .rgb = 0x5f87af } };
-    for (0..g.width) |x| {
-        g.at(@intCast(x), 0).* = .{ .ch = '─', .style = frame_style };
-        g.at(@intCast(x), g.height - 1).* = .{ .ch = '─', .style = frame_style };
-    }
-    for (0..g.height) |y| {
-        g.at(0, @intCast(y)).* = .{ .ch = '│', .style = frame_style };
-        g.at(g.width - 1, @intCast(y)).* = .{ .ch = '│', .style = frame_style };
-    }
-    g.at(0, 0).ch = '┌';
-    g.at(g.width - 1, 0).ch = '┐';
-    g.at(0, g.height - 1).ch = '└';
-    g.at(g.width - 1, g.height - 1).ch = '┘';
-
-    var buf: [64]u8 = undefined;
-    g.print(2, 1, "sif test screen", .{ .fg = .{ .rgb = 0xd7af5f }, .attrs = .{ .bold = true } });
-    g.print(2, 3, std.fmt.bufPrint(&buf, "size: {d}x{d}", .{ g.width, g.height }) catch unreachable, .{});
-    g.print(2, 4, if (kitty) "keyboard: kitty" else "keyboard: legacy", .{});
-    g.print(2, 5, "last key: ", .{});
-    if (last_key) |k| g.print(12, 5, keyName(&buf, k), .{ .attrs = .{ .reverse = true } });
-    g.print(2, 7, "q quits", .{ .attrs = .{ .dim = true } });
-}
-
-fn keyName(buf: []u8, key: input.Key) []const u8 {
-    var w: std.Io.Writer = .fixed(buf);
-    if (key.mods.ctrl) w.writeAll("ctrl+") catch unreachable;
-    if (key.mods.alt) w.writeAll("alt+") catch unreachable;
-    if (key.mods.shift) w.writeAll("shift+") catch unreachable;
-    if (key.mods.super) w.writeAll("super+") catch unreachable;
-    switch (key.code) {
-        .char => |c| if (c == ' ') w.writeAll("space") catch unreachable else w.printUnicodeCodepoint(c) catch unreachable,
-        .f => |n| w.print("f{d}", .{n}) catch unreachable,
-        else => w.writeAll(@tagName(key.code)) catch unreachable,
-    }
-    return w.buffered();
 }

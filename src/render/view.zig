@@ -1,0 +1,188 @@
+//! Draws the editor into a grid: text with a line-number gutter, the
+//! statusline, and the command/message line.
+
+const std = @import("std");
+const Editor = @import("../editor.zig").Editor;
+const grid_mod = @import("grid.zig");
+const Grid = grid_mod.Grid;
+const Style = grid_mod.Style;
+const grapheme = @import("../buffer/grapheme.zig");
+const defaults = @import("../defaults.zig");
+const theme = defaults.theme;
+const tab_width = defaults.tab_width;
+
+pub const Cursor = struct { x: u16, y: u16, bar: bool };
+
+pub fn draw(ed: *Editor, g: *Grid) !Cursor {
+    const b = &ed.buf;
+    const count = b.lineCount();
+    const gutter: u16 = @intCast(@max(3, std.math.log10_int(count) + 1) + 1);
+    if (g.height < 3 or g.width <= gutter + 1) return .{ .x = 0, .y = 0, .bar = false };
+    const text_h = g.height - 2;
+    const text_w = g.width - gutter;
+
+    const cur_line = b.lineOf(ed.cursor.pos);
+    const cur_text = try b.line(cur_line);
+    const cur_byte = ed.cursor.pos - b.lineStart(cur_line);
+    var cur_col = grapheme.columnOf(cur_text, cur_byte, tab_width);
+    var cur_w: usize = 1;
+    if (cur_byte < cur_text.len) {
+        const n = grapheme.next(cur_text, cur_byte);
+        cur_w = grapheme.width(cur_text[cur_byte..][0..n], cur_col, tab_width);
+        // Like vim, the normal-mode cursor sits on the last column of a tab.
+        if (ed.mode != .insert and cur_text[cur_byte] == '\t') {
+            cur_col += cur_w - 1;
+            cur_w = 1;
+        }
+    }
+
+    if (ed.top > cur_line) ed.top = cur_line;
+    if (cur_line >= ed.top + text_h) ed.top = cur_line + 1 - text_h;
+    if (cur_col < ed.left) ed.left = cur_col;
+    if (cur_col + cur_w > ed.left + text_w) ed.left = cur_col + cur_w - text_w;
+
+    for (0..text_h) |row| {
+        const n = ed.top + row;
+        if (n >= count) break;
+        const y: u16 = @intCast(row);
+        // Relative numbers, with the absolute number on the cursor line.
+        const num = if (n == cur_line) n + 1 else @max(n, cur_line) - @min(n, cur_line);
+        var num_buf: [24]u8 = undefined;
+        const s = std.fmt.bufPrint(&num_buf, "{d}", .{num}) catch unreachable;
+        const style: Style = .{ .fg = if (n == cur_line) theme.gutter_current else theme.gutter };
+        _ = try g.print(gutter - 1 - @as(u16, @intCast(s.len)), y, gutter - 1, s, style);
+        try drawLine(g, try b.line(n), gutter, y, ed.left, text_w);
+    }
+
+    try drawStatus(ed, g, text_h, cur_line, cur_col);
+
+    const bottom = g.height - 1;
+    if (ed.mode == .command) {
+        _ = try g.print(0, bottom, g.width, ":", .{});
+        const end = try g.print(1, bottom, g.width, ed.cmdline.items, .{});
+        return .{ .x = @min(end, g.width - 1), .y = bottom, .bar = true };
+    }
+    const msg_style: Style = .{ .fg = if (ed.message_is_error) theme.err else theme.text };
+    _ = try g.print(0, bottom, g.width, ed.message.items, msg_style);
+
+    return .{
+        .x = gutter + @as(u16, @intCast(cur_col - ed.left)),
+        .y = @intCast(cur_line - ed.top),
+        .bar = ed.mode == .insert,
+    };
+}
+
+fn drawLine(g: *Grid, text: []const u8, x0: u16, y: u16, left: usize, width: usize) !void {
+    const right = left + width;
+    const special: Style = .{ .fg = theme.special };
+    var col: usize = 0;
+    var i: usize = 0;
+    while (i < text.len and col < right) {
+        const n = grapheme.next(text, i);
+        const cluster = text[i..][0..n];
+        i += n;
+        const w = grapheme.width(cluster, col, tab_width);
+        defer col += w;
+        if (col + w <= left) continue;
+        const x: u16 = @intCast(x0 + @max(col, left) - left);
+        // Clusters cut by an edge, and tabs, are drawn as spaces.
+        const visible = @min(col + w, right) - @max(col, left);
+        if (col < left or col + w > right) {
+            g.fill(x, x + @as(u16, @intCast(visible)), y, .{});
+            continue;
+        }
+        switch (grapheme.display(cluster)) {
+            .text => try g.set(x, y, cluster, w == 2, .{}),
+            .tab => g.fill(x, x + @as(u16, @intCast(w)), y, .{}),
+            .caret => |c| {
+                try g.set(x, y, "^", false, special);
+                try g.set(x + 1, y, &.{c}, false, special);
+            },
+            .replacement => try g.set(x, y, "\u{fffd}", false, special),
+        }
+    }
+}
+
+fn drawStatus(ed: *Editor, g: *Grid, y: u16, cur_line: usize, cur_col: usize) !void {
+    const bar: Style = .{ .fg = theme.status_fg, .bg = theme.status_bg };
+    g.fill(0, g.width, y, bar);
+    const mode: Style = .{
+        .fg = theme.mode_fg,
+        .bg = if (ed.mode == .insert) theme.mode_insert else theme.mode_normal,
+        .attrs = .{ .bold = true },
+    };
+    var pos_buf: [48]u8 = undefined;
+    const pos = std.fmt.bufPrint(&pos_buf, " {d}:{d} ", .{ cur_line + 1, cur_col + 1 }) catch unreachable;
+    const pos_x = g.width -| @as(u16, @intCast(pos.len));
+
+    var x = try g.print(0, y, pos_x, if (ed.mode == .insert) " INS " else " NOR ", mode);
+    x = try g.print(@min(x + 1, pos_x), y, pos_x, ed.buf.path orelse "[scratch]", bar);
+    if (ed.buf.modified) _ = try g.print(x, y, pos_x, " [+]", bar);
+    _ = try g.print(pos_x, y, g.width, pos, bar);
+}
+
+const testing = std.testing;
+const Buffer = @import("../buffer/buffer.zig").Buffer;
+
+fn rowText(g: *const Grid, y: u16, out: []u8) []const u8 {
+    var len: usize = 0;
+    for (0..g.width) |x| {
+        const cell = g.at(@intCast(x), y).*;
+        if (cell.wide_tail) continue;
+        const s = g.bytes(cell);
+        @memcpy(out[len..][0..s.len], s);
+        len += s.len;
+    }
+    return std.mem.trimEnd(u8, out[0..len], " ");
+}
+
+test "draws gutter, text, statusline and scrolls to the cursor" {
+    var ed: Editor = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .buf = try Buffer.initBytes(testing.allocator, "one\n\ttab\n界x\n\x01\nfive"),
+    };
+    defer ed.deinit();
+    var g = try Grid.init(testing.allocator, 20, 5);
+    defer g.deinit();
+    var row: [64]u8 = undefined;
+
+    var cur = try draw(&ed, &g);
+    try testing.expectEqualStrings("  1 one", rowText(&g, 0, &row));
+    try testing.expectEqualStrings("  1     tab", rowText(&g, 1, &row));
+    try testing.expectEqualStrings("  2 界x", rowText(&g, 2, &row));
+    try testing.expectEqualStrings(" NOR  [scratch] 1:1", rowText(&g, 3, &row));
+    try testing.expectEqual(Cursor{ .x = 4, .y = 0, .bar = false }, cur);
+
+    ed.cursor.pos = ed.buf.lineStart(4) + 2;
+    g.clear();
+    cur = try draw(&ed, &g);
+    try testing.expectEqual(@as(usize, 2), ed.top);
+    try testing.expectEqualStrings("  2 界x", rowText(&g, 0, &row));
+    try testing.expectEqualStrings("  1 ^A", rowText(&g, 1, &row));
+    try testing.expectEqualStrings("  5 five", rowText(&g, 2, &row));
+    try testing.expectEqual(Cursor{ .x = 6, .y = 2, .bar = false }, cur);
+
+    // Normal-mode cursor on a tab sits on its last column.
+    ed.cursor.pos = ed.buf.lineStart(1);
+    g.clear();
+    cur = try draw(&ed, &g);
+    try testing.expectEqual(Cursor{ .x = 7, .y = 0, .bar = false }, cur);
+}
+
+test "scrolls horizontally" {
+    var ed: Editor = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .buf = try Buffer.initBytes(testing.allocator, "abcdefghijklmnopqrstuvwxyz"),
+    };
+    defer ed.deinit();
+    var g = try Grid.init(testing.allocator, 12, 3);
+    defer g.deinit();
+    var row: [64]u8 = undefined;
+    ed.cursor.pos = 20;
+    const cur = try draw(&ed, &g);
+    try testing.expectEqual(@as(usize, 13), ed.left);
+    try testing.expectEqualStrings("  1 nopqrstu", rowText(&g, 0, &row));
+    try testing.expectEqual(Cursor{ .x = 11, .y = 0, .bar = false }, cur);
+}

@@ -1,1 +1,17 @@
+const Color = @import("render/grid.zig").Color;
+
 pub const esc_timeout_ms = 25;
+pub const tab_width = 4;
+
+pub const theme = struct {
+    pub const text: Color = .default;
+    pub const gutter: Color = .{ .rgb = 0x5c6370 };
+    pub const gutter_current: Color = .{ .rgb = 0xabb2bf };
+    pub const status_fg: Color = .{ .rgb = 0xabb2bf };
+    pub const status_bg: Color = .{ .rgb = 0x2c313a };
+    pub const mode_fg: Color = .{ .rgb = 0x1e2127 };
+    pub const mode_normal: Color = .{ .rgb = 0x61afef };
+    pub const mode_insert: Color = .{ .rgb = 0x98c379 };
+    pub const special: Color = .{ .rgb = 0x5c6370 };
+    pub const err: Color = .{ .rgb = 0xe06c75 };
+};
