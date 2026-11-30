@@ -1,19 +1,33 @@
-# dev-template: zig
 {
-  description = "Zig dev shell";
+  description = "Sif, a terminal text editor";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
-  outputs = { nixpkgs, ... }:
+  outputs = { self, nixpkgs, ... }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
     in {
+      packages.${system}.default = pkgs.stdenv.mkDerivation {
+        pname = "sif";
+        version = builtins.head
+          (builtins.match ''.*\.version = "([^"]+)".*'' (builtins.readFile ./build.zig.zon));
+        src = self;
+        nativeBuildInputs = [ pkgs.zig_0_17.hook pkgs.pkg-config ];
+        buildInputs = [ pkgs.tree-sitter ];
+        postInstall = ''
+          mkdir -p $out/share/sif
+          cp -r runtime $out/share/sif/runtime
+        '';
+      };
+
       devShells.${system}.default = pkgs.mkShell {
-        # zig + zls come from the same nixpkgs rev, so their versions match.
-        # For zig master instead: add github:mitchellh/zig-overlay and use
-        # zigpkgs.master — but zls must then track master too (github:zigtools/zls).
-        packages = [ pkgs.zig pkgs.zls ];
+        packages = [
+          pkgs.zig_0_17
+          pkgs.zls_0_17
+          pkgs.pkg-config
+          pkgs.tree-sitter
+        ];
       };
     };
 }

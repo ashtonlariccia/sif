@@ -8,8 +8,8 @@ Read `docs/DESIGN.md` before you write any code. It is the source of truth for a
 
 ## Toolchain
 
-- **Zig 0.16.0, pinned** through `flake.nix`. Run `nix develop` to get the toolchain.
-- 0.16 broke a lot of the standard library. It has the `std.Io` interface, and `main` takes `std.process.Init` ("juicy main"). Most Zig code you've seen is 0.15 or older (`std.io.getStdOut()`, `GeneralPurposeAllocator` boilerplate in main, and so on). **Don't write from memory.** When you're unsure of an API, look in the 0.16 std source at `$(zig env | jq -r .lib_dir)/std`.
+- **Zig 0.17, pinned** through `flake.nix` (`zig_0_17`, `zls_0_17`). Run `nix develop` to get the toolchain.
+- 0.16 broke a lot of the standard library and 0.17 keeps those changes. It has the `std.Io` interface, and `main` takes `std.process.Init` ("juicy main"). Most Zig code you've seen is 0.15 or older (`std.io.getStdOut()`, `GeneralPurposeAllocator` boilerplate in main, and so on). **Don't write from memory.** When you're unsure of an API, look in the 0.17 std source at the `std_dir` that `zig env` prints.
 - For terminal and event-loop syscalls (`poll`, `signalfd`, `eventfd`, `ioctl` for the window size, `termios`), call `std.os.linux` directly. v1 runs on **Linux only**.
 - Tree-sitter: link nixpkgs' `libtree-sitter` and import its header with `@cImport`. Don't vendor it or write bindings.
 
