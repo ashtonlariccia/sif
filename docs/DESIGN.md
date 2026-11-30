@@ -1,0 +1,105 @@
+# Sif — Design
+
+Status: agreed design, v1. Change this doc first, then the code.
+
+## Scope
+
+**In v1:** vim motions and operators (curated, see MOTIONS.md); tree-sitter syntax highlighting and text objects; the Space+f fuzzy file picker with preview; LSP (completion, diagnostics, go-to-definition, hover); auto-pairing.
+
+**Not in v1:** multiple cursors; plugins or scripting; GUI; Windows or macOS; themes and the config system (decided later; v1 uses one built-in theme and hard-coded settings in `src/defaults.zig`); splits and tabs (to decide after M3).
+
+## Source layout
+
+```
+src/
+  main.zig            entry, arg parsing, runtime path resolution
+  defaults.zig        hard-coded settings and theme until the config system exists
+  term/               raw mode, input decoding, kitty keyboard protocol, output
+  render/             cell grid, frame diff, UI components (statusline, gutter, picker, popups)
+  buffer/             piece table, line index, undo, file I/O, UTF-8 / grapheme helpers
+  vim/                key parser, motions, operators, text objects, registers, modes, dot-repeat
+  syntax/             tree-sitter loading, highlighting, ts text objects, auto-pair context
+  picker/             file walker, .gitignore, fuzzy scorer, preview
+  lsp/                JSON-RPC transport, client state, features
+  loop.zig            the poll loop and worker message queue
+runtime/
+  queries/<lang>/     copied from Helix (MPL-2.0), with LICENSE
+  grammars/           dev-only: locally built parser .so files (git-ignored)
+```
+
+## 1. Text buffer — piece table
+
+- The original file is mmapped read-only. Typed text goes into one append-only *add* buffer per document. Nothing else is allocated per edit.
+- The document is a list of pieces `{source: original|add, start, len}`. v1 keeps them in a flat array. Switch to a balanced tree of pieces only if benchmarks on large files show the flat array is slow.
+- A **line-start index** is cached and updated incrementally on edit.
+- **Undo** saves a copy of the piece list per undo step (one insert-mode session = one step, like vim). Redo is a second stack. The add buffer is never compacted while the file is open.
+- "No clutter": a document owns exactly two text stores (the mmap and the add buffer) plus its piece list. Closing the document frees all three. Nothing is ever written to disk except on `:w`. No swap files in v1.
+- **Positions are byte offsets** into the UTF-8 document. Cursor movement steps by grapheme cluster. Screen columns come from a precomputed display-width table (East Asian wide characters, zero-width combining marks, emoji). Invalid UTF-8 is shown as `�`, and the original bytes are kept and saved unchanged.
+- Tree-sitter reads the document through `TSInput.read`, a callback over the pieces, so the text is never flattened into one string.
+
+## 2. Vim engine
+
+- **Key parser.** One `Pending` struct `{count, register, operator, operator_count, partial_keys}`. Each key either moves this state forward, completes a `Command`, or cancels. Counts multiply (`2d3w` = delete 6 words).
+- **Motions** are plain functions: `fn(buf: *const Buffer, pos: usize, count: u32) ?Range`. `Range = {start, end, kind: .charwise|.linewise|.blockwise, inclusive: bool}`. A table maps keys to motion functions.
+- **Operators** take a `Range` and the target register: `fn(ctx: *Editor, range: Range, reg: Register) void`.
+- **Text objects** (`iw`, `a(`, `i"`, and so on) return a `Range` the same way motions do. Tree-sitter text objects (`af`/`if`, `ac`/`ic` and so on) go in M4 and use the same interface.
+- **Dot-repeat** replays the last change `Command` plus the text typed in insert mode, not raw keystrokes.
+- **Registers:** unnamed, `0`–`9`, `a`–`z` (uppercase appends), `_`, `+`/`*` for the system clipboard (OSC 52 when running over SSH, `wl-copy` locally).
+- **Modes:** normal, insert, visual, visual-line, visual-block, operator-pending, command-line (`:`), and replace.
+- Every command must be listed in MOTIONS.md. The engine should make adding one a single table entry plus a function.
+
+## 3. Rendering
+
+- Raw mode, alternate screen, hidden cursor while drawing, 24-bit color.
+- Two `Cell` grids `{grapheme, fg, bg, attrs}`: the previous frame and the next. Each frame, compare them and send only the cells that changed in **one** `write()`, wrapped in synchronized output (`CSI ? 2026 h/l`).
+- Redraw only when something happened. The loop does nothing while idle.
+- **Keyboard:** at startup, query `CSI ? u`. If the terminal answers, enable the kitty keyboard protocol (progressive enhancement flag 1: disambiguate escape codes). Ghostty supports it. Over SSH the escape sequences pass straight through to whatever terminal is on the other end, so the same detection works there. Without kitty support, fall back to legacy decoding with an Esc timeout (default 25 ms; Ashton will make it configurable later). Under tmux, kitty mode only works with `extended-keys` turned on, so the fallback covers that case too.
+- Every frame's temporary allocations go in an arena that is reset after `write()`.
+
+## 4. Concurrency
+
+```
+main thread: poll([stdin, signalfd(SIGWINCH,SIGTERM...), eventfd(worker wake)])
+  └─ owns Editor (buffers, vim state, syntax trees, UI state)
+workers → Queue(Message) + eventfd write
+  - one thread per LSP server (blocking read on its stdout, parse, post message)
+  - picker: file walk + scoring (cancelled and restarted on each query change)
+  - initial parse of files > 1 MB (show plain text until the tree arrives)
+```
+
+The main thread sends work to a worker as a message, never as a shared pointer. Data that crosses threads is copied, or ownership is handed over with the message.
+
+## 5. Syntax
+
+- Grammars are shared objects loaded with `dlopen` (`tree_sitter_<lang>` symbol). Queries are Helix's `highlights.scm`, `textobjects.scm`, `indents.scm` and `injections.scm`.
+- **Runtime lookup**, first match wins:
+  1. `$SIF_RUNTIME`
+  2. `~/.config/sif/runtime` (user-added grammars and queries)
+  3. `<exe dir>/../share/sif/runtime` (the system install from `nix build` / NixOS)
+  4. `./runtime` when built in Debug (development)
+- **Curated grammars:** the Nix package installs only the languages on the list below, built from nixpkgs' `tree-sitter-grammars` so they always match the libtree-sitter version. To add a language, add it to the list in `flake.nix`.
+  - Initial list (Ashton to edit): zig, rust, c, cpp, nix, bash, python, json, toml, yaml, markdown, lua, go, javascript, typescript, html, css, sql.
+- **Highlighting** keeps the full syntax tree for the whole file and runs the highlight query only on the visible byte range. A jump of any size (`G`, `gg`, `/`, go-to-definition) therefore re-runs one query on about one screen of text, so there's no added delay. Edits re-parse incrementally.
+- Injections (for example, code blocks inside Markdown) go in M4 only if they're cheap. Otherwise later.
+
+## 6. Helix-derived features
+
+- **Space+f picker:** the file walk respects `.gitignore`, `.ignore` and hidden files. An fzf-style scorer runs on the worker and streams results in batches. The preview shows the file with highlighting (reusing the syntax module), limited to the visible preview window.
+- **LSP:** JSON-RPC over stdio, `std.json`. v1 does `initialize`, document sync (incremental), `completion`, `publishDiagnostics`, `definition` and `hover`. The server for each language is hard-coded in `defaults.zig` until the config system exists.
+- **Auto-pairs:** `() [] {} "" '' \`\``. Typing over a closing character moves past it instead of doubling it. Backspace deletes the pair when the cursor is between `()`. Tree-sitter decides when not to pair (inside strings and comments, and after a word character for quotes).
+- **Completion menu** (M6): popup driven by LSP completions, `<C-n>`/`<C-p>` to move (vim keys), `<C-y>` to accept.
+
+## Milestones
+
+| # | Deliverable | Done when |
+|---|---|---|
+| M0 | Repo, flake, `build.zig`, CI-less `zig build test` | `nix develop && zig build run` prints a version |
+| M1 | Terminal layer: raw mode, input decoding (kitty + legacy), cell grid + diff, poll loop, resize | A test screen redraws on resize and quits on `q`; idle CPU 0% |
+| M2 | Piece table, open/save, normal + insert, basic motions (hjkl, w/b/e, 0/$, gg/G), statusline, line numbers | Ashton can edit and save a real file |
+| M3 | Full vim grammar from MOTIONS.md: operators, counts, text objects, visual modes, registers, undo/redo, dot-repeat, `:` commands, search | Ashton's daily editing works without falling back to vim |
+| M4 | Tree-sitter: highlighting, ts text objects, auto-pairs, `nix build` installs grammars | Highlighting on all curated langs; jump latency unchanged |
+| M5 | Space+f picker with preview | Picker results < 50 ms on a 10k-file repo |
+| M6 | LSP: diagnostics, completion menu, goto-def, hover | Works with zls and rust-analyzer |
+| M7 | Config system + themes (design TBD with Ashton) | — |
+
+Each milestone ends with the performance numbers from CLAUDE.md and at most three suggested Helix features.
