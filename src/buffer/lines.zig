@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const PieceTable = @import("piece_table.zig").PieceTable;
 
 /// Byte offset where each line starts. Lines are separated by '\n'; the
 /// text holds no final newline (Buffer keeps that as a flag), so there is
@@ -21,6 +22,22 @@ pub const Lines = struct {
 
     pub fn deinit(l: *Lines, gpa: Allocator) void {
         l.starts.deinit(gpa);
+    }
+
+    /// Rebuilds the index from scratch, one piece at a time.
+    pub fn rebuild(l: *Lines, gpa: Allocator, table: *const PieceTable) !void {
+        l.starts.clearRetainingCapacity();
+        try l.starts.append(gpa, 0);
+        var offset: usize = 0;
+        for (table.pieces.items) |p| {
+            const text = table.bytes(p);
+            var i: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, text, i, '\n')) |nl| {
+                try l.starts.append(gpa, offset + nl + 1);
+                i = nl + 1;
+            }
+            offset += text.len;
+        }
     }
 
     pub fn count(l: *const Lines) usize {

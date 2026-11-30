@@ -18,12 +18,14 @@ pub const Cursor = struct {
     want: usize,
 };
 
+pub const Op = enum { delete, change, yank };
+
 pub const Args = struct {
     count: u32 = 1,
     /// A count was typed (`G` and `gg` treat a missing count differently from 1).
     has_count: bool = false,
-    /// An operator is pending.
-    op: bool = false,
+    /// The pending operator, if any.
+    op: ?Op = null,
 };
 
 pub const Error = std.mem.Allocator.Error;
@@ -213,9 +215,7 @@ const Walker = struct {
         const c = grapheme.decode(w.text[w.col..]).cp orelse return if (w.big) 1 else 2;
         if (c == ' ' or c == '\t' or c == 0xa0) return 0;
         if (w.big) return 1;
-        if (c < 0x80) return if (std.ascii.isAlphanumeric(@intCast(c)) or c == '_') 2 else 1;
-        if (c < 0xc0) return 1;
-        return 2;
+        return if (isWordChar(c)) 2 else 1;
     }
 
     fn skipChars(w: *Walker, class: u2, forward: bool) Error!bool {
@@ -226,6 +226,13 @@ const Walker = struct {
         return false;
     }
 };
+
+/// A keyword character: ASCII letters, digits and '_', and everything from
+/// U+00C0 up (vim gives CJK and emoji classes of their own; sif does not).
+pub fn isWordChar(c: u21) bool {
+    if (c < 0x80) return std.ascii.isAlphanumeric(@intCast(c)) or c == '_';
+    return c >= 0xc0;
+}
 
 /// vim checks `inc() >= 1`: the walker reached the end of a line.
 fn movedOn(i: Walker.Inc) bool {
@@ -274,14 +281,17 @@ fn bckWord(w: *Walker, count: u32) Error!bool {
     return true;
 }
 
-/// vim's end_word() with stop == false and empty == false.
-fn endWord(w: *Walker, count: u32) Error!bool {
+/// vim's end_word() with empty == false. With `stop`, a cursor already at the
+/// end of a word stays there (`cw` on the last character of a word).
+fn endWord(w: *Walker, count: u32, stop_first: bool) Error!bool {
+    var stop = stop_first;
     for (0..count) |_| {
+        defer stop = false;
         const sclass = w.cls();
         if (try w.inc() == .at_end) return false;
         if (w.cls() == sclass and sclass != 0) {
             if (try w.skipChars(sclass, true)) return false;
-        } else {
+        } else if (!stop or sclass == 0) {
             while (w.cls() == 0) {
                 if (try w.inc() == .at_end) return false;
             }
@@ -313,8 +323,9 @@ fn bckendWord(w: *Walker, count: u32) Error!bool {
 /// When a word motion fails (vim's FAIL) the cursor keeps however far it got.
 /// `b` and `ge` also cancel a pending operator; `w` and `e` do not.
 fn finish(cur: Cursor, w: *const Walker, ok: bool, args: Args, inclusive: bool, fail_cancels_op: bool) ?Range {
-    if (!ok and args.op and fail_cancels_op) return null;
-    if (w.pos() == cur.pos) return null;
+    if (!ok and args.op != null and fail_cancels_op) return null;
+    // An inclusive motion that did not move still covers one character.
+    if (w.pos() == cur.pos and !inclusive) return null;
     return charwise(cur.pos, w.pos(), inclusive);
 }
 
@@ -322,7 +333,11 @@ fn wordForward(comptime big: bool) Motion {
     return struct {
         fn f(b: *Buffer, cur: Cursor, args: Args) Error!?Range {
             var w = try Walker.init(b, cur.pos, big);
-            return finish(cur, &w, try fwdWord(&w, args.count, args.op), args, false, false);
+            // vim: `cw` on a non-blank changes to the end of the word, like `ce`.
+            if (args.op == .change and w.col < w.text.len and w.cls() != 0) {
+                return finish(cur, &w, try endWord(&w, args.count, true), args, true, false);
+            }
+            return finish(cur, &w, try fwdWord(&w, args.count, args.op != null), args, false, false);
         }
     }.f;
 }
@@ -340,7 +355,7 @@ fn wordEnd(comptime big: bool) Motion {
     return struct {
         fn f(b: *Buffer, cur: Cursor, args: Args) Error!?Range {
             var w = try Walker.init(b, cur.pos, big);
-            return finish(cur, &w, try endWord(&w, args.count), args, true, false);
+            return finish(cur, &w, try endWord(&w, args.count, false), args, true, false);
         }
     }.f;
 }
@@ -388,7 +403,7 @@ fn expectMotion(before: []const u8, keys: []const u8, args: Args, after: ?[]cons
     const want = grapheme.columnOf(line, pos - b.lineStart(b.lineOf(pos)), tab_width);
     const r = try find(keys).?.func(&b, .{ .pos = pos, .want = want }, args);
     if (after) |a| {
-        const end = if (args.op) r.?.end else try clampNormal(&b, r.?.end);
+        const end = if (args.op != null) r.?.end else try clampNormal(&b, r.?.end);
         try testing.expectEqual(std.mem.indexOfScalar(u8, a, '|').?, end);
     } else {
         try testing.expectEqual(@as(?Range, null), r);
@@ -401,7 +416,7 @@ test "h l" {
     try expectMotion("|abcd", "h", .{}, null);
     try expectMotion("a|bcd", "l", .{ .count = 2 }, "abc|d");
     try expectMotion("abc|d", "l", .{}, "abc|d");
-    try expectMotion("abc|d", "l", .{ .op = true }, "abcd|");
+    try expectMotion("abc|d", "l", .{ .op = .delete }, "abcd|");
     try expectMotion("|é\u{301}x", "l", .{}, "é\u{301}|x");
     try expectMotion("|", "l", .{}, null);
 }
@@ -441,9 +456,9 @@ test "w W" {
     try expectMotion("foo |bar\n\nbaz", "w", .{}, "foo bar\n|\nbaz");
     try expectMotion("|a b c d", "w", .{ .count = 3 }, "a b c |d");
     try expectMotion("foo |bar", "w", .{}, "foo ba|r");
-    try expectMotion("|foo bar", "w", .{ .op = true }, "foo |bar");
-    try expectMotion("foo |bar\nbaz", "w", .{ .op = true }, "foo bar|\nbaz");
-    try expectMotion("foo |bar", "w", .{ .op = true }, "foo bar|");
+    try expectMotion("|foo bar", "w", .{ .op = .delete }, "foo |bar");
+    try expectMotion("foo |bar\nbaz", "w", .{ .op = .delete }, "foo bar|\nbaz");
+    try expectMotion("foo |bar", "w", .{ .op = .delete }, "foo bar|");
 }
 
 test "b B" {
@@ -471,6 +486,13 @@ test "e E ge gE" {
 test "failed word motions keep partial movement" {
     try expectMotion("|a b", "e", .{ .count = 5 }, "a |b");
     try expectMotion("a |b", "b", .{ .count = 5 }, "|a b");
-    try expectMotion("a |b", "b", .{ .count = 5, .op = true }, "|a b");
-    try expectMotion("|a b", "b", .{ .op = true }, null);
+    try expectMotion("a |b", "b", .{ .count = 5, .op = .delete }, "|a b");
+    try expectMotion("|a b", "b", .{ .op = .delete }, null);
+}
+
+test "cw changes to the end of the word" {
+    try expectMotion("f|oo bar", "w", .{ .op = .change }, "fo|o bar");
+    try expectMotion("fo|o bar", "w", .{ .op = .change }, "fo|o bar");
+    try expectMotion("|foo bar baz", "w", .{ .op = .change, .count = 2 }, "foo ba|r baz");
+    try expectMotion("foo| bar", "w", .{ .op = .change }, "foo |bar");
 }

@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const PieceTable = @import("piece_table.zig").PieceTable;
 const Lines = @import("lines.zig").Lines;
+const undo = @import("undo.zig");
 
 /// One open document. Owns the file mapping, the piece table and the line index.
 pub const Buffer = struct {
@@ -16,8 +17,15 @@ pub const Buffer = struct {
     /// The buffer has no lines at all (a new or empty file, or every line
     /// deleted). Saving writes zero bytes instead of one empty line.
     empty: bool,
-    modified: bool = false,
     scratch: std.ArrayList(u8) = .empty,
+    history: undo.History = .{},
+    /// The current undo step already has its snapshot.
+    step_saved: bool = false,
+    step_cursor: usize = 0,
+    /// Identifies the current text state; `saved_id` is the state on disk.
+    id: u64 = 0,
+    next_id: u64 = 1,
+    saved_id: u64 = 0,
 
     /// Opens `path`, or starts an empty buffer for it if it does not exist.
     pub fn open(gpa: Allocator, io: Io, path: []const u8) !Buffer {
@@ -80,6 +88,7 @@ pub const Buffer = struct {
         b.table.deinit(b.gpa);
         b.lines.deinit(b.gpa);
         b.scratch.deinit(b.gpa);
+        b.history.deinit(b.gpa);
         if (b.map) |*m| {
             const file = m.file;
             m.destroy(io);
@@ -122,7 +131,7 @@ pub const Buffer = struct {
         }
         try w.interface.flush();
         try af.replace(io);
-        b.modified = false;
+        b.saved_id = b.id;
         return size;
     }
 
@@ -153,17 +162,78 @@ pub const Buffer = struct {
         return b.table.slice(b.gpa, b.lineStart(n), b.lineEnd(n), &b.scratch);
     }
 
+    pub fn isModified(b: *const Buffer) bool {
+        return b.id != b.saved_id;
+    }
+
+    /// Starts a new undo step. Its snapshot is taken at the first edit, so a
+    /// step that changes nothing leaves no trace. `cursor` is restored on undo.
+    pub fn startStep(b: *Buffer, cursor: usize) void {
+        b.step_saved = false;
+        b.step_cursor = cursor;
+    }
+
+    fn beforeEdit(b: *Buffer) !void {
+        if (b.step_saved) return;
+        const s = try b.snapshot(b.step_cursor);
+        errdefer s.deinit(b.gpa);
+        try b.history.undo.append(b.gpa, s);
+        b.history.clearRedo(b.gpa);
+        b.step_saved = true;
+        b.id = b.next_id;
+        b.next_id += 1;
+    }
+
+    fn snapshot(b: *const Buffer, cursor: usize) !undo.Snapshot {
+        return .{
+            .pieces = try b.gpa.dupe(@import("piece_table.zig").Piece, b.table.pieces.items),
+            .len = b.table.len,
+            .eol = b.eol,
+            .empty = b.empty,
+            .cursor = cursor,
+            .id = b.id,
+        };
+    }
+
+    /// Moves the current state onto `to` and restores the top of `from`.
+    /// Returns the cursor saved with the restored state, or null if `from` is empty.
+    fn swapState(b: *Buffer, from: *std.ArrayList(undo.Snapshot), to: *std.ArrayList(undo.Snapshot), cursor: usize) !?usize {
+        if (from.items.len == 0) return null;
+        const current = try b.snapshot(cursor);
+        errdefer current.deinit(b.gpa);
+        try to.append(b.gpa, current);
+        const s = from.pop().?;
+        defer s.deinit(b.gpa);
+        b.table.pieces.clearRetainingCapacity();
+        try b.table.pieces.appendSlice(b.gpa, s.pieces);
+        b.table.len = s.len;
+        b.eol = s.eol;
+        b.empty = s.empty;
+        b.id = s.id;
+        try b.lines.rebuild(b.gpa, &b.table);
+        b.step_saved = false;
+        return s.cursor;
+    }
+
+    pub fn undoStep(b: *Buffer, cursor: usize) !?usize {
+        return b.swapState(&b.history.undo, &b.history.redo, cursor);
+    }
+
+    pub fn redoStep(b: *Buffer, cursor: usize) !?usize {
+        return b.swapState(&b.history.redo, &b.history.undo, cursor);
+    }
+
     pub fn insert(b: *Buffer, pos: usize, text: []const u8) !void {
+        try b.beforeEdit();
         try b.table.insert(b.gpa, pos, text);
         try b.lines.inserted(b.gpa, pos, text);
         b.empty = false;
-        b.modified = true;
     }
 
     pub fn delete(b: *Buffer, start: usize, end: usize) !void {
+        try b.beforeEdit();
         try b.table.delete(b.gpa, start, end);
         b.lines.deleted(start, end);
-        b.modified = true;
     }
 
     /// Deletes every line.
@@ -197,7 +267,7 @@ test "lines follow edits" {
     try testing.expectEqual(@as(usize, 8), b.lineStart(2));
     try b.delete(3, 7);
     try testing.expectEqualStrings("two", try b.line(1));
-    try testing.expect(b.modified);
+    try testing.expect(b.isModified());
 }
 
 test "open and save round trip" {
@@ -213,7 +283,7 @@ test "open and save round trip" {
     try testing.expectEqual(@as(usize, 2), b.lineCount());
     try b.insert(5, ",");
     try testing.expectEqual(@as(usize, 13), try b.save(io));
-    try testing.expect(!b.modified);
+    try testing.expect(!b.isModified());
 
     var out: [64]u8 = undefined;
     try testing.expectEqualStrings("hello,\nworld\n", try tmp.dir.readFile(io, "f.txt", &out));
@@ -239,4 +309,48 @@ test "new file" {
     try testing.expect(b.empty);
     try b.insert(0, "x");
     try testing.expectEqual(@as(usize, 2), try b.save(io));
+}
+
+fn expectText(b: *const Buffer, expected: []const u8) !void {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try b.table.write(&out.writer);
+    try testing.expectEqualStrings(expected, out.written());
+}
+
+test "undo and redo steps" {
+    var b = try Buffer.initBytes(testing.allocator, "ab\ncd");
+    defer b.deinit(testing.io);
+    b.startStep(1);
+    try b.insert(1, "x");
+    try b.insert(2, "\ny");
+    b.startStep(7);
+    try b.delete(0, 3);
+    try expectText(&b, "yb\ncd");
+    try testing.expectEqual(@as(usize, 2), b.lineCount());
+
+    try testing.expectEqual(@as(?usize, 7), try b.undoStep(0));
+    try expectText(&b, "ax\nyb\ncd");
+    try testing.expectEqual(@as(?usize, 1), try b.undoStep(7));
+    try expectText(&b, "ab\ncd");
+    try testing.expectEqual(@as(usize, 2), b.lineCount());
+    try testing.expect(!b.isModified());
+    try testing.expectEqual(@as(?usize, null), try b.undoStep(1));
+
+    try testing.expectEqual(@as(?usize, 7), try b.redoStep(1));
+    try expectText(&b, "ax\nyb\ncd");
+    try testing.expect(b.isModified());
+
+    // A new change drops the redo history.
+    b.startStep(0);
+    try b.insert(0, "!");
+    try testing.expectEqual(@as(?usize, null), try b.redoStep(0));
+}
+
+test "a step that changes nothing is not recorded" {
+    var b = try Buffer.initBytes(testing.allocator, "a");
+    defer b.deinit(testing.io);
+    b.startStep(0);
+    b.startStep(0);
+    try testing.expectEqual(@as(?usize, null), try b.undoStep(0));
 }

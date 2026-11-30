@@ -6,7 +6,9 @@ const Editor = @import("../editor.zig").Editor;
 const grid_mod = @import("grid.zig");
 const Grid = grid_mod.Grid;
 const Style = grid_mod.Style;
+const Color = grid_mod.Color;
 const grapheme = @import("../buffer/grapheme.zig");
+const search = @import("../vim/search.zig");
 const defaults = @import("../defaults.zig");
 const theme = defaults.theme;
 const tab_width = defaults.tab_width;
@@ -51,14 +53,16 @@ pub fn draw(ed: *Editor, g: *Grid) !Cursor {
         const s = std.fmt.bufPrint(&num_buf, "{d}", .{num}) catch unreachable;
         const style: Style = .{ .fg = if (n == cur_line) theme.gutter_current else theme.gutter };
         _ = try g.print(gutter - 1 - @as(u16, @intCast(s.len)), y, gutter - 1, s, style);
-        try drawLine(g, try b.line(n), gutter, y, ed.left, text_w);
+        const bg = if (n == cur_line) theme.cursor_line else theme.background;
+        try drawLine(g, try b.line(n), gutter, y, ed.left, text_w, bg, ed.highlightPattern());
     }
 
     try drawStatus(ed, g, text_h, cur_line, cur_col);
 
     const bottom = g.height - 1;
-    if (ed.mode == .command) {
-        _ = try g.print(0, bottom, g.width, ":", .{});
+    if (ed.mode == .command or ed.mode == .search) {
+        const prefix = if (ed.mode == .command) ":" else if (ed.prompt.?.backward) "?" else "/";
+        _ = try g.print(0, bottom, g.width, prefix, .{});
         const end = try g.print(1, bottom, g.width, ed.cmdline.items, .{});
         return .{ .x = @min(end, g.width - 1), .y = bottom, .bar = true };
     }
@@ -72,9 +76,12 @@ pub fn draw(ed: *Editor, g: *Grid) !Cursor {
     };
 }
 
-fn drawLine(g: *Grid, text: []const u8, x0: u16, y: u16, left: usize, width: usize) !void {
+/// Draws one line of text. `bg` is the line's background; matches of `pat`
+/// get the search background.
+fn drawLine(g: *Grid, text: []const u8, x0: u16, y: u16, left: usize, width: usize, bg: Color, pat: ?search.Pattern) !void {
     const right = left + width;
-    const special: Style = .{ .fg = theme.special };
+    g.fill(x0, x0 + @as(u16, @intCast(width)), y, .{ .bg = bg });
+    var match: ?usize = if (pat) |p| search.nextInLine(text, 0, p) else null;
     var col: usize = 0;
     var i: usize = 0;
     while (i < text.len and col < right) {
@@ -83,17 +90,25 @@ fn drawLine(g: *Grid, text: []const u8, x0: u16, y: u16, left: usize, width: usi
         i += n;
         const w = grapheme.width(cluster, col, tab_width);
         defer col += w;
+        const at = i - n;
+        while (match) |m| {
+            if (at < m + pat.?.text.len) break;
+            match = search.nextInLine(text, m + pat.?.text.len, pat.?);
+        }
+        const in_match = if (match) |m| at >= m else false;
+        const style: Style = .{ .bg = if (in_match) theme.search else bg };
+        const special: Style = .{ .fg = theme.special, .bg = style.bg };
         if (col + w <= left) continue;
         const x: u16 = @intCast(x0 + @max(col, left) - left);
         // Clusters cut by an edge, and tabs, are drawn as spaces.
         const visible = @min(col + w, right) - @max(col, left);
         if (col < left or col + w > right) {
-            g.fill(x, x + @as(u16, @intCast(visible)), y, .{});
+            g.fill(x, x + @as(u16, @intCast(visible)), y, style);
             continue;
         }
         switch (grapheme.display(cluster)) {
-            .text => try g.set(x, y, cluster, w == 2, .{}),
-            .tab => g.fill(x, x + @as(u16, @intCast(w)), y, .{}),
+            .text => try g.set(x, y, cluster, w == 2, style),
+            .tab => g.fill(x, x + @as(u16, @intCast(w)), y, style),
             .caret => |c| {
                 try g.set(x, y, "^", false, special);
                 try g.set(x + 1, y, &.{c}, false, special);
@@ -117,7 +132,7 @@ fn drawStatus(ed: *Editor, g: *Grid, y: u16, cur_line: usize, cur_col: usize) !v
 
     var x = try g.print(0, y, pos_x, if (ed.mode == .insert) " INS " else " NOR ", mode);
     x = try g.print(@min(x + 1, pos_x), y, pos_x, ed.buf.path orelse "[scratch]", bar);
-    if (ed.buf.modified) _ = try g.print(x, y, pos_x, " [+]", bar);
+    if (ed.buf.isModified()) _ = try g.print(x, y, pos_x, " [+]", bar);
     _ = try g.print(pos_x, y, g.width, pos, bar);
 }
 

@@ -38,5 +38,6 @@ test {
     _ = @import("vim/pending.zig");
     _ = @import("vim/operators.zig");
     _ = @import("vim/command_line.zig");
+    _ = @import("vim/search.zig");
     _ = @import("editor.zig");
 }

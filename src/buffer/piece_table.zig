@@ -26,7 +26,7 @@ pub const PieceTable = struct {
         pt.pieces.deinit(gpa);
     }
 
-    fn bytes(pt: *const PieceTable, p: Piece) []const u8 {
+    pub fn bytes(pt: *const PieceTable, p: Piece) []const u8 {
         const store = switch (p.source) {
             .original => pt.original,
             .add => pt.add.items,

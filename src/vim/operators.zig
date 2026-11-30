@@ -4,12 +4,20 @@ const grapheme = @import("../buffer/grapheme.zig");
 const motions = @import("motions.zig");
 const Range = motions.Range;
 
-/// Deletes `r` and returns where the cursor goes.
-pub fn delete(b: *Buffer, range: Range) !usize {
+/// The bytes an operator acts on. A linewise region runs from the start of
+/// its first line to the end of its last, without the final newline.
+pub const Region = struct {
+    start: usize,
+    end: usize,
+    linewise: bool,
+};
+
+/// Turns a motion's range into the bytes it covers, applying vim's rules
+/// for inclusive and exclusive motions.
+pub fn region(b: *Buffer, range: Range) !Region {
     var r = range;
     if (r.end < r.start) std.mem.swap(usize, &r.start, &r.end);
     if (r.kind == .charwise) try adjustExclusive(b, &r);
-
     switch (r.kind) {
         .charwise => {
             var end = r.end;
@@ -18,23 +26,12 @@ pub fn delete(b: *Buffer, range: Range) !usize {
                 const text = try b.line(n);
                 end += grapheme.next(text, end - b.lineStart(n));
             }
-            try b.delete(r.start, end);
-            return motions.clampNormal(b, r.start);
+            return .{ .start = r.start, .end = end, .linewise = false };
         },
-        .linewise => {
-            const first = b.lineOf(r.start);
-            const last = b.lineOf(r.end);
-            if (first == 0 and last == b.lineCount() - 1) {
-                try b.clear();
-                return 0;
-            }
-            if (last == b.lineCount() - 1) {
-                // No newline follows the last line, so take the one before it.
-                try b.delete(b.lineEnd(first - 1), b.lineEnd(last));
-                return motions.firstNonBlankOf(b, first - 1);
-            }
-            try b.delete(b.lineStart(first), b.lineStart(last + 1));
-            return motions.firstNonBlankOf(b, first);
+        .linewise => return .{
+            .start = b.lineStart(b.lineOf(r.start)),
+            .end = b.lineEnd(b.lineOf(r.end)),
+            .linewise = true,
         },
     }
 }
@@ -55,34 +52,77 @@ fn adjustExclusive(b: *Buffer, r: *Range) !void {
     }
 }
 
+/// Deletes `reg` and returns where the cursor goes.
+pub fn delete(b: *Buffer, reg: Region) !usize {
+    if (!reg.linewise) {
+        try b.delete(reg.start, reg.end);
+        return motions.clampNormal(b, reg.start);
+    }
+    const first = b.lineOf(reg.start);
+    const last = b.lineOf(reg.end);
+    if (first == 0 and last == b.lineCount() - 1) {
+        try b.clear();
+        return 0;
+    }
+    if (last == b.lineCount() - 1) {
+        // No newline follows the last line, so take the one before it.
+        try b.delete(b.lineEnd(first - 1), reg.end);
+        return motions.firstNonBlankOf(b, first - 1);
+    }
+    try b.delete(reg.start, b.lineStart(last + 1));
+    return motions.firstNonBlankOf(b, first);
+}
+
+/// Deletes `reg` for `c` and returns where insert mode starts. A linewise
+/// change keeps one empty line.
+pub fn change(b: *Buffer, reg: Region) !usize {
+    try b.delete(reg.start, reg.end);
+    return reg.start;
+}
+
 const testing = std.testing;
 
-/// `before` and `after` mark the cursor with '|'. Runs `keys` (a motion) with
-/// an operator pending, then deletes.
-fn expectDelete(before: []const u8, keys: []const u8, args: motions.Args, after: []const u8) !void {
-    const pos = std.mem.indexOfScalar(u8, before, '|').?;
-    var text_buf: [256]u8 = undefined;
-    const text = text_buf[0 .. before.len - 1];
-    @memcpy(text[0..pos], before[0..pos]);
-    @memcpy(text[pos..], before[pos + 1 ..]);
-    var b = try Buffer.initBytes(testing.allocator, text);
+/// Splits `marked` at its '|' into text and cursor position.
+fn unmark(marked: []const u8, buf: []u8) struct { text: []u8, pos: usize } {
+    const pos = std.mem.indexOfScalar(u8, marked, '|').?;
+    const text = buf[0 .. marked.len - 1];
+    @memcpy(text[0..pos], marked[0..pos]);
+    @memcpy(text[pos..], marked[pos + 1 ..]);
+    return .{ .text = text, .pos = pos };
+}
+
+fn expectOp(
+    comptime op: fn (*Buffer, Region) anyerror!usize,
+    op_kind: motions.Op,
+    before: []const u8,
+    keys: []const u8,
+    args: motions.Args,
+    after: []const u8,
+) !void {
+    var before_buf: [256]u8 = undefined;
+    const in = unmark(before, &before_buf);
+    var b = try Buffer.initBytes(testing.allocator, in.text);
     defer b.deinit(testing.io);
     var op_args = args;
-    op_args.op = true;
-    const r = (try motions.find(keys).?.func(&b, .{ .pos = pos, .want = 0 }, op_args)).?;
-    const cursor = try delete(&b, r);
+    op_args.op = op_kind;
+    const r = (try motions.find(keys).?.func(&b, .{ .pos = in.pos, .want = 0 }, op_args)).?;
+    const cursor = try op(&b, try region(&b, r));
 
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try b.table.write(&out.writer);
-    const got = out.written();
-    var expected_buf: [256]u8 = undefined;
-    const want_pos = std.mem.indexOfScalar(u8, after, '|').?;
-    const expected = expected_buf[0 .. after.len - 1];
-    @memcpy(expected[0..want_pos], after[0..want_pos]);
-    @memcpy(expected[want_pos..], after[want_pos + 1 ..]);
-    try testing.expectEqualStrings(expected, got);
-    try testing.expectEqual(want_pos, cursor);
+    var after_buf: [256]u8 = undefined;
+    const want = unmark(after, &after_buf);
+    try testing.expectEqualStrings(want.text, out.written());
+    try testing.expectEqual(want.pos, cursor);
+}
+
+fn expectDelete(before: []const u8, keys: []const u8, args: motions.Args, after: []const u8) !void {
+    try expectOp(delete, .delete, before, keys, args, after);
+}
+
+fn expectChange(before: []const u8, keys: []const u8, args: motions.Args, after: []const u8) !void {
+    try expectOp(change, .change, before, keys, args, after);
 }
 
 test "dw de d$ dh" {
@@ -105,11 +145,18 @@ test "exclusive motion ending in column 0" {
     try expectDelete("a |b\nc", "w", .{ .count = 2 }, "a| ");
 }
 
-test "linewise" {
+test "linewise delete" {
     try expectDelete("a\n|b\nc", "j", .{}, "|a");
     try expectDelete("a\n|b\nc", "k", .{}, "|c");
     try expectDelete("a\nb\n|c", "k", .{}, "|a");
     try expectDelete("|a\nb\nc", "G", .{}, "|");
     try expectDelete("a\nb\n|c", "gg", .{}, "|");
     try expectDelete("a\n  |b\nc\nd", "G", .{ .count = 3, .has_count = true }, "a\n|d");
+}
+
+test "change" {
+    try expectChange("f|oo bar", "w", .{}, "f| bar");
+    try expectChange("foo| bar", "w", .{}, "foo|bar");
+    try expectChange("a\n|b\nc\nd", "j", .{}, "a\n|\nd");
+    try expectChange("|a\nb", "G", .{}, "|");
 }

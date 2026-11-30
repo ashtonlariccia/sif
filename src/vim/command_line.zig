@@ -13,16 +13,18 @@ pub fn run(ed: *Editor, line: []const u8) !void {
     if (eql(name, "w")) {
         _ = try write(ed);
     } else if (eql(name, "q")) {
-        if (ed.buf.modified) return notSaved(ed);
+        if (ed.buf.isModified()) return notSaved(ed);
         ed.quit = true;
     } else if (eql(name, "q!")) {
         ed.quit = true;
     } else if (eql(name, "wq")) {
         if (try write(ed)) ed.quit = true;
     } else if (eql(name, "x")) {
-        if (!ed.buf.modified or try write(ed)) ed.quit = true;
+        if (!ed.buf.isModified() or try write(ed)) ed.quit = true;
+    } else if (eql(name, "noh") or eql(name, "nohlsearch")) {
+        ed.search_hidden = true;
     } else if (eql(name, "e")) {
-        if (ed.buf.modified) return notSaved(ed);
+        if (ed.buf.isModified()) return notSaved(ed);
         const path = if (arg.len > 0) arg else ed.buf.path orelse
             return ed.setMessage(true, "E32: No file name", .{});
         // `path` may point into the buffer being replaced.

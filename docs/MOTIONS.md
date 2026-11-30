@@ -15,20 +15,22 @@ The list below is a starting draft of common vim commands, all unchecked. Check 
 - [ ] `H M L`
 - [ ] `<C-d> <C-u> <C-f> <C-b>`
 - [ ] `zz zt zb`
-- [ ] `/ ? n N * #`
+- [x] `/ ? n N * #`
 - [ ] marks: `m{a-z}`, `` `{a-z} ``, `'{a-z}`
 - [ ] `<C-o> <C-i>` (jumplist)
 
 ## Operators
 - [x] `d`
-- [ ] `c y`
+- [x] `c y`
 - [x] `dd`
-- [ ] `cc yy` / `D C Y`
+- [x] `cc yy`
+- [ ] `D C Y`
 - [ ] `> < =`
 - [ ] `gu gU g~ ~`
-- [ ] `x X s S r R`
+- [x] `x`
+- [ ] `X s S r R`
 - [ ] `J gJ`
-- [ ] `p P`
+- [x] `p P`
 
 ## Text objects
 - [ ] `iw aw iW aW`
@@ -49,8 +51,8 @@ The list below is a starting draft of common vim commands, all unchecked. Check 
 - [ ] visual-block `I A`
 
 ## Edit / history
-- [ ] `u <C-r>`
-- [ ] `.`
+- [x] `u <C-r>`
+- [x] `.`
 - [ ] registers `"{reg}`
 - [ ] macros `q{reg}` / `@{reg}` / `@@`
 - [ ] `<C-a> <C-x>`
@@ -59,7 +61,7 @@ The list below is a starting draft of common vim commands, all unchecked. Check 
 - [x] `:w :q :wq :x :q! :e {file}`
 - [ ] `:{n}` (goto line)
 - [ ] `:s` / `:%s` substitute
-- [ ] `:noh`
+- [x] `:noh`
 
 ## Sif-specific (Helix-borrowed UI, leader = Space)
 - [ ] `<Space>f` file picker

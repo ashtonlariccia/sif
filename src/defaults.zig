@@ -5,6 +5,9 @@ pub const tab_width = 4;
 
 pub const theme = struct {
     pub const text: Color = .default;
+    pub const background: Color = .default;
+    pub const cursor_line: Color = .{ .rgb = 0x24272e };
+    pub const search: Color = .{ .rgb = 0x3e4452 };
     pub const gutter: Color = .{ .rgb = 0x5c6370 };
     pub const gutter_current: Color = .{ .rgb = 0xabb2bf };
     pub const status_fg: Color = .{ .rgb = 0xabb2bf };
