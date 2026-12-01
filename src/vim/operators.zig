@@ -3,7 +3,8 @@ const Buffer = @import("../buffer/buffer.zig").Buffer;
 const grapheme = @import("../buffer/grapheme.zig");
 const motions = @import("motions.zig");
 const case = @import("../buffer/case.zig");
-const tab_width = @import("../defaults.zig").tab_width;
+const defaults = @import("../defaults.zig");
+const tab_width = defaults.tab_width;
 const Range = motions.Range;
 
 /// The bytes an operator acts on. A linewise region runs from the start of
@@ -94,7 +95,7 @@ pub fn shift(b: *Buffer, first: usize, last: usize, outdent: bool, times: u32) !
         while (i < text.len and (text[i] == ' ' or text[i] == '\t')) : (i += 1) {
             cols = if (text[i] == '\t') cols + tab_width - cols % tab_width else cols + 1;
         }
-        const step = tab_width * times;
+        const step = defaults.indent_width * times;
         const new_cols = if (outdent) cols -| step else cols + step;
         var indent: [256]u8 = undefined;
         const tabs = @min(new_cols / tab_width, indent.len);

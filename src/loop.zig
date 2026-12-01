@@ -35,7 +35,7 @@ pub fn run(gpa: Allocator, term: *const tty.Tty, ed: *Editor) !void {
     while (true) {
         if (dirty) {
             next.clear();
-            const cursor = try view.draw(ed, &next);
+            const cursor = try view.draw(ed, &next, frame.allocator());
             var out: std.Io.Writer.Allocating = .init(frame.allocator());
             const w = &out.writer;
             try w.writeAll(sync_begin);
