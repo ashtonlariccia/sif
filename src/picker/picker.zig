@@ -1,7 +1,9 @@
 //! The file picker: the query and matches on the main thread, and a worker
 //! that walks the directory sif was started from and scores the paths.
 //! The worker owns the path list. It posts the best matches whenever the
-//! query changes, and every so often while the walk is still going.
+//! query or the browsed directory changes, and every so often while the
+//! walk is still going. With an empty query it lists the browsed
+//! directory's own entries; otherwise it matches every file below it.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -24,10 +26,14 @@ pub const Results = struct {
     session: u64,
     /// The query they answer.
     gen: u64,
+    /// From the walked directory. A directory's ends in `/`.
     paths: [][]const u8,
     /// Holds the bytes of `paths`.
     names: []u8,
-    /// How many paths matched, and how many there are.
+    /// Bytes of each path taken by the browsed directory and its `/`.
+    dir_len: usize,
+    /// How many entries matched, and how many files are below the
+    /// browsed directory.
     matched: usize,
     total: usize,
     /// The walk is over.
@@ -51,10 +57,12 @@ const Worker = struct {
     root: Io.Dir,
     thread: std.Thread = undefined,
 
-    /// Guards `query`; the worker waits on `cond` for a new one.
+    /// Guards `query` and `dir`; the worker waits on `cond` for new ones.
     mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
     query: std.ArrayList(u8) = .empty,
+    /// The browsed directory, from the walked one; empty for itself.
+    dir: std.ArrayList(u8) = .empty,
     /// Bumped with each query; the worker checks it to drop stale scoring.
     gen: std.atomic.Value(u64) = .init(0),
     stop: std.atomic.Value(bool) = .init(false),
@@ -66,8 +74,10 @@ const Worker = struct {
         defer files.deinit(w.gpa);
         var query: std.ArrayList(u8) = .empty;
         defer query.deinit(w.gpa);
+        var dir: std.ArrayList(u8) = .empty;
+        defer dir.deinit(w.gpa);
         defer w.root.close(w.io);
-        const err = w.walk(arena.allocator(), &files, &query);
+        const err = w.walk(arena.allocator(), &files, &query, &dir);
         // Sent once the walk is over, then once per new query.
         var gen = w.gen.load(.acquire);
         var done_sent = false;
@@ -78,8 +88,8 @@ const Worker = struct {
                 w.mutex.unlock(w.io);
                 if (w.stop.load(.acquire)) return;
             }
-            gen = w.takeQuery(&query) catch return;
-            const r = (w.score(files.items, query.items, gen, true) catch return) orelse continue;
+            gen = w.takeQuery(&query, &dir) catch return;
+            const r = (w.score(files.items, query.items, dir.items, gen, true) catch return) orelse continue;
             if (err) |_| {} else |e| r.err = e;
             w.queue.push(w.gpa, .{ .picked = r }) catch {
                 r.destroy(w.gpa);
@@ -90,7 +100,7 @@ const Worker = struct {
     }
 
     /// Walks the tree into `files`, posting matches as it goes.
-    fn walk(w: *Worker, arena: Allocator, files: *std.ArrayList([]const u8), query: *std.ArrayList(u8)) !void {
+    fn walk(w: *Worker, arena: Allocator, files: *std.ArrayList([]const u8), query: *std.ArrayList(u8), dir: *std.ArrayList(u8)) !void {
         var walker = try Walker.init(w.gpa, w.io, w.root);
         defer walker.deinit(w.io);
         var last = Io.Timestamp.now(w.io, .awake);
@@ -102,8 +112,8 @@ const Worker = struct {
             const now = Io.Timestamp.now(w.io, .awake);
             if (sent_gen == w.gen.load(.acquire) and last.durationTo(now).toMilliseconds() < walk_post_ms) continue;
             last = now;
-            const gen = try w.takeQuery(query);
-            const r = try w.score(files.items, query.items, gen, false) orelse continue;
+            const gen = try w.takeQuery(query, dir);
+            const r = try w.score(files.items, query.items, dir.items, gen, false) orelse continue;
             w.queue.push(w.gpa, .{ .picked = r }) catch |err| {
                 r.destroy(w.gpa);
                 return err;
@@ -112,60 +122,98 @@ const Worker = struct {
         }
     }
 
-    /// Copies the current query; returns its generation.
-    fn takeQuery(w: *Worker, out: *std.ArrayList(u8)) !u64 {
+    /// Copies the current query and directory; returns their generation.
+    fn takeQuery(w: *Worker, query: *std.ArrayList(u8), dir: *std.ArrayList(u8)) !u64 {
         w.mutex.lockUncancelable(w.io);
         defer w.mutex.unlock(w.io);
-        out.clearRetainingCapacity();
-        try out.appendSlice(w.gpa, w.query.items);
+        query.clearRetainingCapacity();
+        try query.appendSlice(w.gpa, w.query.items);
+        dir.clearRetainingCapacity();
+        try dir.appendSlice(w.gpa, w.dir.items);
         return w.gen.load(.acquire);
     }
 
-    const Hit = struct { score: i32, index: u32 };
+    /// `path` is from the browsed directory, without a trailing `/`.
+    const Hit = struct { score: i32, index: u32, path: []const u8, dir: bool };
 
-    fn better(files: []const []const u8, a: Hit, b: Hit) bool {
+    fn better(a: Hit, b: Hit) bool {
         if (a.score != b.score) return a.score > b.score;
-        const la = files[a.index].len;
-        const lb = files[b.index].len;
-        if (la != lb) return la < lb;
+        if (!std.mem.eql(u8, a.path, b.path) or a.dir != b.dir) return before(a.path, a.dir, b.path, b.dir);
         return a.index < b.index;
     }
 
-    /// The best matches of `files`; null if a newer query came in.
-    fn score(w: *Worker, files: []const []const u8, query: []const u8, gen: u64, done: bool) !?*Results {
+    /// The best matches of `files` below `dir`; null if a newer query came in.
+    fn score(w: *Worker, files: []const []const u8, query: []const u8, dir: []const u8, gen: u64, done: bool) !?*Results {
+        const dir_len = if (dir.len == 0) 0 else dir.len + 1;
         var top: std.ArrayList(Hit) = .empty;
         defer top.deinit(w.gpa);
         try top.ensureTotalCapacity(w.gpa, max_results + 1);
         var matched: usize = 0;
+        var total: usize = 0;
+        // The walk is depth first, so the files below a directory are next
+        // to each other: it is listed once, at the first of them.
+        var last_dir: []const u8 = "";
         for (files, 0..) |f, i| {
             if (i % 1024 == 1023 and w.gen.load(.acquire) != gen) return null;
-            const s = fuzzy.score(query, f, null) orelse continue;
+            if (dir.len > 0 and !(f.len > dir.len and std.mem.startsWith(u8, f, dir) and f[dir.len] == '/')) continue;
+            total += 1;
+            var hit: Hit = .{ .score = 0, .index = @intCast(i), .path = f[dir_len..], .dir = false };
+            if (query.len == 0) {
+                if (std.mem.indexOfScalar(u8, hit.path, '/')) |slash| {
+                    if (std.mem.eql(u8, hit.path[0..slash], last_dir)) continue;
+                    last_dir = hit.path[0..slash];
+                    hit.path = last_dir;
+                    hit.dir = true;
+                }
+            } else hit.score = fuzzy.score(query, hit.path, null) orelse continue;
             matched += 1;
-            const hit: Hit = .{ .score = s, .index = @intCast(i) };
-            if (top.items.len == max_results and !better(files, hit, top.items[max_results - 1])) continue;
+            if (top.items.len == max_results and !better(hit, top.items[max_results - 1])) continue;
             var at = top.items.len;
-            while (at > 0 and better(files, hit, top.items[at - 1])) at -= 1;
+            while (at > 0 and better(hit, top.items[at - 1])) at -= 1;
             top.insertAssumeCapacity(at, hit);
             if (top.items.len > max_results) _ = top.pop();
         }
         var len: usize = 0;
-        for (top.items) |h| len += files[h.index].len;
+        for (top.items) |h| len += dir_len + h.path.len + @intFromBool(h.dir);
         const names = try w.gpa.alloc(u8, len);
         errdefer w.gpa.free(names);
         const paths = try w.gpa.alloc([]const u8, top.items.len);
         errdefer w.gpa.free(paths);
         var at: usize = 0;
         for (top.items, paths) |h, *p| {
-            const f = files[h.index];
-            @memcpy(names[at..][0..f.len], f);
-            p.* = names[at..][0..f.len];
-            at += f.len;
+            const full = files[h.index][0 .. dir_len + h.path.len];
+            @memcpy(names[at..][0..full.len], full);
+            if (h.dir) names[at + full.len] = '/';
+            const n = full.len + @intFromBool(h.dir);
+            p.* = names[at..][0..n];
+            at += n;
         }
         const r = try w.gpa.create(Results);
-        r.* = .{ .session = w.session, .gen = gen, .paths = paths, .names = names, .matched = matched, .total = files.len, .done = done };
+        r.* = .{ .session = w.session, .gen = gen, .paths = paths, .names = names, .dir_len = dir_len, .matched = matched, .total = total, .done = done };
         return r;
     }
 };
+
+/// Whether path `a` sorts before path `b`: at each level files come before
+/// directories, then names in order ignoring case. `a_dir` and `b_dir` say
+/// whether the paths themselves are directories.
+fn before(a: []const u8, a_dir: bool, b: []const u8, b_dir: bool) bool {
+    var ia = std.mem.splitScalar(u8, a, '/');
+    var ib = std.mem.splitScalar(u8, b, '/');
+    while (true) {
+        const ca = ia.next().?;
+        const cb = ib.next().?;
+        const da = ia.peek() != null or a_dir;
+        const db = ib.peek() != null or b_dir;
+        if (da != db) return db;
+        if (!std.mem.eql(u8, ca, cb)) return switch (std.ascii.orderIgnoreCase(ca, cb)) {
+            .lt => true,
+            .gt => false,
+            .eq => std.mem.lessThan(u8, ca, cb),
+        };
+        if (ia.peek() == null or ib.peek() == null) return ia.peek() == null and ib.peek() != null;
+    }
+}
 
 pub const Picker = struct {
     gpa: Allocator,
@@ -175,6 +223,8 @@ pub const Picker = struct {
     /// The walked directory, for reading previews; the worker has its own.
     root: Io.Dir,
     query: std.ArrayList(u8) = .empty,
+    /// The browsed directory, from the walked one; empty for itself.
+    dir: std.ArrayList(u8) = .empty,
     gen: u64 = 0,
     results: ?*Results = null,
     selected: usize = 0,
@@ -183,22 +233,23 @@ pub const Picker = struct {
     /// The selected file's preview, kept while it stays selected.
     preview: ?Preview = null,
 
-    /// Starts walking `dir`; paths are relative to it.
-    pub fn open(gpa: Allocator, io: Io, queue: *Queue, session: u64, dir: []const u8) !Picker {
-        const root = try Io.Dir.cwd().openDir(io, dir, .{});
+    /// Starts walking `root_path` and browsing `start`, a directory below
+    /// it; paths are relative to `root_path`.
+    pub fn open(gpa: Allocator, io: Io, queue: *Queue, session: u64, root_path: []const u8, start: []const u8) !Picker {
+        var dir: std.ArrayList(u8) = .empty;
+        errdefer dir.deinit(gpa);
+        try dir.appendSlice(gpa, start);
+        const root = try Io.Dir.cwd().openDir(io, root_path, .{});
         errdefer root.close(io);
-        const walk_root = try Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
-        const w = gpa.create(Worker) catch |err| {
-            walk_root.close(io);
-            return err;
-        };
-        w.* = .{ .gpa = gpa, .io = io, .queue = queue, .session = session, .root = walk_root };
-        w.thread = std.Thread.spawn(.{}, Worker.run, .{w}) catch |err| {
-            walk_root.close(io);
-            gpa.destroy(w);
-            return err;
-        };
-        return .{ .gpa = gpa, .io = io, .session = session, .worker = w, .root = root };
+        const w = try gpa.create(Worker);
+        errdefer gpa.destroy(w);
+        w.* = .{ .gpa = gpa, .io = io, .queue = queue, .session = session, .root = undefined };
+        try w.dir.appendSlice(gpa, start);
+        errdefer w.dir.deinit(gpa);
+        w.root = try Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true });
+        errdefer w.root.close(io);
+        w.thread = try std.Thread.spawn(.{}, Worker.run, .{w});
+        return .{ .gpa = gpa, .io = io, .session = session, .worker = w, .root = root, .dir = dir };
     }
 
     pub fn close(p: *Picker) void {
@@ -209,16 +260,20 @@ pub const Picker = struct {
         w.mutex.unlock(p.io);
         w.thread.join();
         w.query.deinit(p.gpa);
+        w.dir.deinit(p.gpa);
         p.gpa.destroy(w);
         if (p.results) |r| r.destroy(p.gpa);
         if (p.preview) |*v| v.deinit(p.io);
         p.query.deinit(p.gpa);
+        p.dir.deinit(p.gpa);
         p.root.close(p.io);
     }
 
-    /// The selected file's preview, loading it if the selection changed.
+    /// The selected file's preview, loading it if the selection changed;
+    /// null for a directory.
     pub fn previewSelected(p: *Picker, langs: *Languages) !?*Preview {
         const path = p.selection() orelse return null;
+        if (std.mem.endsWith(u8, path, "/")) return null;
         if (p.preview) |*v| {
             if (std.mem.eql(u8, v.path, path)) return v;
             v.deinit(p.io);
@@ -228,16 +283,33 @@ pub const Picker = struct {
         return &p.preview.?;
     }
 
-    /// Sends the edited query to the worker.
+    /// Sends the edited query or directory to the worker.
     pub fn queryChanged(p: *Picker) !void {
         const w = p.worker;
         w.mutex.lockUncancelable(p.io);
         defer w.mutex.unlock(p.io);
         w.query.clearRetainingCapacity();
         try w.query.appendSlice(p.gpa, p.query.items);
+        w.dir.clearRetainingCapacity();
+        try w.dir.appendSlice(p.gpa, p.dir.items);
         p.gen += 1;
         w.gen.store(p.gen, .release);
         w.cond.signal(p.io);
+    }
+
+    /// Browses `path`, a directory result (ending in `/`).
+    pub fn enter(p: *Picker, path: []const u8) !void {
+        p.dir.clearRetainingCapacity();
+        try p.dir.appendSlice(p.gpa, path[0 .. path.len - 1]);
+        p.query.clearRetainingCapacity();
+        try p.queryChanged();
+    }
+
+    /// Browses the parent directory, up to the walked one.
+    pub fn up(p: *Picker) !void {
+        if (p.dir.items.len == 0) return;
+        p.dir.shrinkRetainingCapacity(std.mem.lastIndexOfScalar(u8, p.dir.items, '/') orelse 0);
+        try p.queryChanged();
     }
 
     /// Takes results from the worker; ones for an older query are kept
@@ -272,6 +344,29 @@ pub const Picker = struct {
 };
 
 const testing = std.testing;
+const Message = @import("../loop.zig").Message;
+
+/// Waits for the final results of the picker's current query.
+fn settle(pk: *Picker, q: *Queue) !void {
+    var m: std.ArrayList(Message) = .empty;
+    defer m.deinit(testing.allocator);
+    while (true) {
+        var fds = [_]std.os.linux.pollfd{.{ .fd = q.fd, .events = std.os.linux.POLL.IN, .revents = 0 }};
+        _ = std.os.linux.poll(&fds, 1, 2000);
+        m.clearRetainingCapacity();
+        try q.take(testing.allocator, &m);
+        try testing.expect(m.items.len > 0);
+        for (m.items) |msg| pk.receive(msg.picked);
+        const r = pk.results.?;
+        if (r.done and r.gen == pk.gen) return;
+    }
+}
+
+fn expectPaths(p: *const Picker, want: []const []const u8) !void {
+    const r = p.results.?;
+    try testing.expectEqual(want.len, r.paths.len);
+    for (want, r.paths) |a, b| try testing.expectEqualStrings(a, b);
+}
 
 test "worker walks, scores and answers new queries" {
     const io = testing.io;
@@ -287,34 +382,70 @@ test "worker walks, scores and answers new queries" {
     defer queue.deinit(testing.allocator);
     var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    var p = try Picker.open(testing.allocator, io, &queue, 1, dir);
+    var p = try Picker.open(testing.allocator, io, &queue, 1, dir, "");
     defer p.close();
 
-    var msgs: std.ArrayList(@import("../loop.zig").Message) = .empty;
-    defer msgs.deinit(testing.allocator);
-    // Waits for the final results of the current query.
-    const wait = struct {
-        fn f(pk: *Picker, q: *Queue, m: *std.ArrayList(@import("../loop.zig").Message)) !void {
-            while (true) {
-                var fds = [_]std.os.linux.pollfd{.{ .fd = q.fd, .events = std.os.linux.POLL.IN, .revents = 0 }};
-                _ = std.os.linux.poll(&fds, 1, 2000);
-                m.clearRetainingCapacity();
-                try q.take(testing.allocator, m);
-                try testing.expect(m.items.len > 0);
-                for (m.items) |msg| pk.receive(msg.picked);
-                const r = pk.results.?;
-                if (r.done and r.gen == pk.gen) return;
-            }
-        }
-    }.f;
-    try wait(&p, &queue, &msgs);
+    try settle(&p, &queue);
     try testing.expectEqual(@as(usize, 3), p.results.?.total);
-    try testing.expectEqualStrings("README.md", p.selection().?);
+    try expectPaths(&p, &.{ "README.md", "src/" });
 
     try p.query.appendSlice(testing.allocator, "ed");
     try p.queryChanged();
-    try wait(&p, &queue, &msgs);
+    try settle(&p, &queue);
     // README.md matches too, further down.
     try testing.expectEqual(@as(usize, 2), p.results.?.matched);
     try testing.expectEqualStrings("src/editor.zig", p.selection().?);
+}
+
+test "browsing directories" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "b.txt", "A.txt", "ex/02/x.rs", "ex/01/y.rs", "ex/01/sub/z.rs", "ex/top.rs", "Zed/w" }) |f| {
+        if (std.fs.path.dirname(f)) |d| try tmp.dir.createDirPath(io, d);
+        try tmp.dir.writeFile(io, .{ .sub_path = f, .data = "" });
+    }
+    var queue = try Queue.init(io);
+    defer queue.deinit(testing.allocator);
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var p = try Picker.open(testing.allocator, io, &queue, 1, dir, "ex/01");
+    defer p.close();
+
+    try settle(&p, &queue);
+    try expectPaths(&p, &.{ "ex/01/y.rs", "ex/01/sub/" });
+    try testing.expectEqual(@as(usize, 6), p.results.?.dir_len);
+
+    try p.up();
+    try settle(&p, &queue);
+    try expectPaths(&p, &.{ "ex/top.rs", "ex/01/", "ex/02/" });
+    try p.up();
+    try settle(&p, &queue);
+    try expectPaths(&p, &.{ "A.txt", "b.txt", "ex/", "Zed/" });
+    // Already at the walked directory.
+    try p.up();
+    try testing.expectEqualStrings("", p.dir.items);
+
+    try p.enter("ex/");
+    try settle(&p, &queue);
+    try testing.expectEqualStrings("ex", p.dir.items);
+    // A query matches every file below the browsed directory.
+    try p.query.appendSlice(testing.allocator, "rs");
+    try p.queryChanged();
+    try settle(&p, &queue);
+    try testing.expectEqual(@as(usize, 4), p.results.?.matched);
+    try testing.expectEqual(@as(usize, 4), p.results.?.total);
+}
+
+test "path order" {
+    try testing.expect(before("b.txt", false, "a", true));
+    try testing.expect(before("a", false, "b", false));
+    try testing.expect(before("A", false, "b", false));
+    try testing.expect(!before("b", false, "A", false));
+    try testing.expect(before("00", false, "01", false));
+    try testing.expect(before("0003", false, "001", false));
+    try testing.expect(before("x/z.rs", false, "x/a/b.rs", false));
+    try testing.expect(before("a/y.rs", false, "b/x.rs", false));
+    try testing.expect(before("A/y.rs", false, "a/y.rs", false));
+    try testing.expect(!before("a/y.rs", false, "a/y.rs", false));
 }

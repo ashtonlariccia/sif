@@ -236,6 +236,22 @@ pub const Editor = struct {
         }
     }
 
+    /// Enter in the picker: browses the selected directory, or opens the
+    /// selected file and closes the picker.
+    fn pickerChoose(ed: *Editor) !void {
+        const p = &ed.picker.?;
+        const sel = p.selection() orelse return;
+        if (std.mem.endsWith(u8, sel, "/")) return p.enter(sel);
+        // The path points into results that closing frees.
+        const path = try ed.gpa.dupe(u8, sel);
+        defer ed.gpa.free(path);
+        p.close();
+        ed.picker = null;
+        if (ed.buf.isModified()) return command_line.notSaved(ed);
+        ed.open(path) catch |err| return ed.setMessage(true, "\"{s}\" {s}", .{ path, @errorName(err) });
+        try ed.setMessage(false, "\"{s}\" {d}L", .{ path, ed.buf.lineCount() });
+    }
+
     /// A key while the file picker is open.
     fn pickerKey(ed: *Editor, key: input.Key) !void {
         const p = &ed.picker.?;
@@ -245,16 +261,8 @@ pub const Editor = struct {
                 p.close();
                 ed.picker = null;
             },
-            .enter => {
-                // The path points into results that closing frees.
-                const path = try ed.gpa.dupe(u8, p.selection() orelse return);
-                defer ed.gpa.free(path);
-                p.close();
-                ed.picker = null;
-                if (ed.buf.isModified()) return command_line.notSaved(ed);
-                ed.open(path) catch |err| return ed.setMessage(true, "\"{s}\" {s}", .{ path, @errorName(err) });
-                try ed.setMessage(false, "\"{s}\" {d}L", .{ path, ed.buf.lineCount() });
-            },
+            .enter => try ed.pickerChoose(),
+            .left => try p.up(),
             .up => p.move(-1),
             .down => p.move(1),
             .backspace => {
@@ -272,6 +280,8 @@ pub const Editor = struct {
                     if (c == 'p') p.move(-1);
                     return;
                 }
+                // While browsing, Space is Enter; in a query it separates terms.
+                if (c == ' ' and p.query.items.len == 0) return ed.pickerChoose();
                 var utf8: [4]u8 = undefined;
                 try p.query.appendSlice(ed.gpa, utf8[0 .. std.unicode.utf8Encode(c, &utf8) catch unreachable]);
                 try p.queryChanged();
@@ -595,8 +605,18 @@ pub const Editor = struct {
             },
             .scroll => |s| try ed.scroll(s.kind, s.count),
             .picker => {
+                // Browsing starts in the file's directory if it is below
+                // the one sif was started from.
+                var start: std.ArrayList(u8) = .empty;
+                defer start.deinit(ed.gpa);
+                if (ed.buf.path) |path| {
+                    var cwd: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                    const n = std.Io.Dir.cwd().realPath(ed.io, &cwd) catch |err| return ed.setMessage(true, "{s}", .{@errorName(err)});
+                    try std.fs.path.relativeAppendPosix(ed.gpa, &start, cwd[0..n], ".", std.fs.path.dirname(path) orelse ".");
+                    if (std.mem.eql(u8, start.items, "..") or std.mem.startsWith(u8, start.items, "../")) start.clearRetainingCapacity();
+                }
                 ed.picker_session += 1;
-                ed.picker = Picker.open(ed.gpa, ed.io, ed.queue.?, ed.picker_session, ".") catch |err| switch (err) {
+                ed.picker = Picker.open(ed.gpa, ed.io, ed.queue.?, ed.picker_session, ".", start.items) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return ed.setMessage(true, "{s}", .{@errorName(err)}),
                 };

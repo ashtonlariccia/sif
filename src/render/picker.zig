@@ -39,7 +39,12 @@ pub fn draw(ed: *Editor, p: *Picker, g: *Grid, arena: std.mem.Allocator) !view.C
         "…";
     const counts_x = right -| @as(u16, @intCast(grapheme.columnOf(counts, counts.len, tab_width)));
     _ = try g.print(counts_x, my + 1, right, counts, patch(base, ui.text_inactive));
-    var cx = try g.print(x, my + 1, counts_x -| 1, "> ", base);
+    var cx = x;
+    if (p.dir.items.len > 0) {
+        cx = try g.print(cx, my + 1, counts_x -| 1, p.dir.items, patch(base, ui.text_inactive));
+        cx = try g.print(cx, my + 1, counts_x -| 1, "/", patch(base, ui.text_inactive));
+    }
+    cx = try g.print(cx, my + 1, counts_x -| 1, "> ", base);
     cx = try g.print(cx, my + 1, counts_x -| 1, p.query.items, base);
     for (x..right) |col| try g.set(@intCast(col), my + 2, "─", false, border);
 
@@ -52,7 +57,7 @@ pub fn draw(ed: *Editor, p: *Picker, g: *Grid, arena: std.mem.Allocator) !view.C
             const y = my + 3 + @as(u16, @intCast(i - p.scroll));
             const row_style = if (i == p.selected) patch(base, ui.text_focus) else base;
             g.fill(x, right, y, row_style);
-            try drawPath(g, x + 1, right, y, path, p.query.items, row_style, patch(row_style, ui.special), arena);
+            try drawPath(g, x + 1, right, y, path[r.dir_len..], p.query.items, row_style, patch(row_style, ui.special), arena);
         }
     }
 
@@ -169,21 +174,35 @@ test "picker keys and drawing" {
     defer queue.deinit(testing.allocator);
     var ed: Editor = .{ .gpa = testing.allocator, .io = io, .buf = try Buffer.initBytes(testing.allocator, "x"), .queue = &queue };
     defer ed.deinit();
-    ed.picker = try Picker.open(testing.allocator, io, &queue, 1, dir);
+    ed.picker = try Picker.open(testing.allocator, io, &queue, 1, dir, "");
     ed.picker_session = 1;
     try settle(&ed, &queue);
+
+    var g = try Grid.init(testing.allocator, 100, 12);
+    defer g.deinit();
+    var frame = std.heap.ArenaAllocator.init(testing.allocator);
+    defer frame.deinit();
+    var row: [512]u8 = undefined;
+
+    // Space on a directory browses it, and Left goes back up.
+    try ed.handleKey(.{ .code = .down });
+    try ed.handleKey(.{ .code = .{ .char = ' ' } });
+    try settle(&ed, &queue);
+    try testing.expectEqualStrings("src/editor.zig", ed.picker.?.selection().?);
+    _ = try view.draw(&ed, &g, frame.allocator());
+    try testing.expect(std.mem.startsWith(u8, rowText(&g, 2, &row)[6..], "│src/> "));
+    try testing.expect(std.mem.startsWith(u8, rowText(&g, 4, &row)[6..], "│ editor.zig"));
+    try ed.handleKey(.{ .code = .left });
+    try settle(&ed, &queue);
+    try testing.expectEqualStrings("README.md", ed.picker.?.selection().?);
 
     for ("edz") |c| try ed.handleKey(.{ .code = .{ .char = c } });
     try ed.handleKey(.{ .code = .backspace });
     try settle(&ed, &queue);
     try testing.expectEqualStrings("src/editor.zig", ed.picker.?.selection().?);
 
-    var g = try Grid.init(testing.allocator, 100, 12);
-    defer g.deinit();
-    var frame = std.heap.ArenaAllocator.init(testing.allocator);
-    defer frame.deinit();
+    g.clear();
     const cur = try view.draw(&ed, &g, frame.allocator());
-    var row: [512]u8 = undefined;
     // Margins of 6 columns and 1 row; the list takes half the width.
     try testing.expect(std.mem.startsWith(u8, rowText(&g, 2, &row)[6..], "│> ed"));
     try testing.expect(std.mem.indexOf(u8, rowText(&g, 2, &row), "2/2") != null);

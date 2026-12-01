@@ -74,7 +74,7 @@ The list below is a starting draft of common vim commands, all unchecked. Check 
 - [x] `:noh`
 
 ## Sif-specific (Helix-borrowed UI, leader = Space)
-- [x] `<Space>f` file picker: type to filter, `<C-n>`/`<C-p>` or arrows to move, Enter opens, Esc closes; Space alone does nothing
+- [x] `<Space>f` file picker: opens in the current file's directory; type to filter, `<C-n>`/`<C-p>` or Up/Down to move, Enter opens a file or goes into a directory (Space too while the query is empty), Left goes up a directory, Esc closes; Space alone does nothing
 - [ ] `gd` go-to-definition (LSP)
 - [ ] `K` hover (LSP)
 
