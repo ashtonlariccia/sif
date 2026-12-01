@@ -18,7 +18,7 @@ pub const Cursor = struct {
     want: usize,
 };
 
-pub const Op = enum { delete, change, yank, indent, outdent, lower, upper, toggle_case };
+pub const Op = enum { delete, change, yank, indent, outdent, reindent, lower, upper, toggle_case };
 
 pub const Args = struct {
     count: u32 = 1,

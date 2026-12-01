@@ -16,11 +16,32 @@ pub fn build(b: *std.Build) void {
     mod.addOptions("build_options", options);
     mod.linkSystemLibrary("tree-sitter", .{});
 
+    const c = b.addTranslateC(.{
+        .root_source_file = b.path("src/syntax/c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    c.linkSystemLibrary("tree-sitter", .{});
+    mod.addImport("c", c.createModule());
+
     const exe = b.addExecutable(.{
         .name = "sf",
         .root_module = mod,
     });
     b.installArtifact(exe);
+    // Next to the executable, where the runtime lookup finds it.
+    b.installDirectory(.{
+        .source_dir = b.path("runtime"),
+        .install_dir = .prefix,
+        .install_subdir = "share/sif/runtime",
+    });
+    // A symlink into the Nix store, made by `nix develop`; installed on its
+    // own because installDirectory does not follow symlinks inside a tree.
+    b.installDirectory(.{
+        .source_dir = b.path("runtime/grammars"),
+        .install_dir = .prefix,
+        .install_subdir = "share/sif/runtime/grammars",
+    });
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

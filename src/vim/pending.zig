@@ -5,6 +5,7 @@ const std = @import("std");
 const input = @import("../term/input.zig");
 const motions = @import("motions.zig");
 const textobjects = @import("textobjects.zig");
+const surround = @import("surround.zig");
 const Op = motions.Op;
 
 pub const Insert = enum { i, a, I, A, o, O, gi };
@@ -39,6 +40,8 @@ pub const VisualAction = union(enum) {
     op: struct { op: Op, linewise: bool },
     join: bool,
     replace: u21,
+    /// `S{ch}` (vim-surround).
+    surround: u8,
 };
 
 pub const Command = union(enum) {
@@ -63,9 +66,13 @@ pub const Command = union(enum) {
     jump: struct { newer: bool, count: u32 },
     /// `v` (false) or `V` (true).
     visual_mode: bool,
+    /// vim-surround's `ds{target}` (`with` null) and `cs{target}{with}`.
+    surround: struct { target: u8, with: ?u8, count: u32 },
+    /// vim-surround's `ys{motion}{ch}` and `yss{ch}`.
+    surround_add: struct { target: Target, args: motions.Args, ch: u8 },
 };
 
-const CharArg = enum { f, F, t, T, r, m, backtick, quote };
+const CharArg = enum { f, F, t, T, r, m, backtick, quote, surround_target, surround_with, surround_add, surround_visual };
 
 const max_count = 99_999_999;
 
@@ -76,6 +83,12 @@ pub const Pending = struct {
     /// A prefix key (`g`, `z`, `i`, `a`) waiting for the next one.
     prefix: ?u8 = null,
     char_arg: ?CharArg = null,
+    /// `ys` was typed: the target is followed by the replacement.
+    surround: bool = false,
+    /// The target of `cs`, waiting for the replacement.
+    surround_target: u8 = 0,
+    /// The motion of `ys`, waiting for the replacement.
+    saved: ?struct { target: Target, args: motions.Args } = null,
 
     /// Feeds one key. Returns a command once one is complete.
     pub fn feed(p: *Pending, key: input.Key, visual: bool) ?Command {
@@ -129,6 +142,21 @@ pub const Pending = struct {
             p.char_arg = a;
             return null;
         }
+        if (c == 's' and !visual and p.op != null) {
+            if (p.op == .yank) {
+                if (p.surround) return p.finish(.lines);
+                p.surround = true;
+                return null;
+            }
+            if ((p.op == .delete or p.op == .change) and p.count == null) {
+                p.char_arg = .surround_target;
+                return null;
+            }
+        }
+        if (visual and c == 'S' and p.op == null) {
+            p.char_arg = .surround_visual;
+            return null;
+        }
         if (p.op) |op| if (c == opChar(op)) return p.finish(.lines);
         if (visual) {
             if (p.visualKey(c)) |cmd| return cmd;
@@ -143,6 +171,7 @@ pub const Pending = struct {
                 'y' => .yank,
                 '>' => .indent,
                 '<' => .outdent,
+                '=' => .reindent,
                 else => null,
             };
             if (op) |o| return p.startOp(o);
@@ -221,6 +250,28 @@ pub const Pending = struct {
                 if (ch < 'a' or ch > 'z') return p.cancel();
                 return p.finish(.{ .mark = .{ .name = @intCast(ch), .exact = arg == .backtick } });
             },
+            .surround_target => {
+                if (ch > 0x7f) return p.cancel();
+                const n = p.op_count orelse 1;
+                if (p.op == .change) {
+                    p.surround_target = @intCast(ch);
+                    p.char_arg = .surround_with;
+                    return null;
+                }
+                p.* = .{};
+                return .{ .surround = .{ .target = @intCast(ch), .with = null, .count = n } };
+            },
+            .surround_with, .surround_add, .surround_visual => {
+                if (surround.marks(ch) == null) return p.cancel();
+                const with: u8 = @intCast(ch);
+                const saved = p.*;
+                p.* = .{};
+                return switch (arg) {
+                    .surround_with => .{ .surround = .{ .target = saved.surround_target, .with = with, .count = saved.op_count orelse 1 } },
+                    .surround_add => .{ .surround_add = .{ .target = saved.saved.?.target, .args = saved.saved.?.args, .ch = with } },
+                    else => .{ .visual = .{ .action = .{ .surround = with }, .count = saved.count orelse 1 } },
+                };
+            },
         }
     }
 
@@ -279,11 +330,12 @@ pub const Pending = struct {
             'd', 'x' => return p.visualOp(.delete, false),
             'D', 'X' => return p.visualOp(.delete, true),
             'c', 's' => return p.visualOp(.change, false),
-            'C', 'S', 'R' => return p.visualOp(.change, true),
+            'C', 'R' => return p.visualOp(.change, true),
             'y' => return p.visualOp(.yank, false),
             'Y' => return p.visualOp(.yank, true),
             '>' => return p.visualOp(.indent, false),
             '<' => return p.visualOp(.outdent, false),
+            '=' => return p.visualOp(.reindent, false),
             '~' => return p.visualOp(.toggle_case, false),
             'J' => .{ .visual = .{ .action = .{ .join = true }, .count = count } },
             'v' => .{ .visual_mode = false },
@@ -341,14 +393,21 @@ pub const Pending = struct {
         } } };
     }
 
-    fn finish(p: *Pending, target: Target) Command {
-        const cmd: Command = .{ .target = .{ .op = p.op, .target = target, .args = .{
+    fn finish(p: *Pending, target: Target) ?Command {
+        const args: motions.Args = .{
             .count = @min(max_count, (p.op_count orelse 1) * (p.count orelse 1)),
             .has_count = p.count != null or p.op_count != null,
             .op = p.op,
-        } } };
+        };
+        if (p.surround) {
+            // `ys` takes a motion or text object, not a search prompt.
+            if (target == .prompt) return p.cancel();
+            p.* = .{ .char_arg = .surround_add, .saved = .{ .target = target, .args = args } };
+            return null;
+        }
+        const op = p.op;
         p.* = .{};
-        return cmd;
+        return .{ .target = .{ .op = op, .target = target, .args = args } };
     }
 
     pub fn isEmpty(p: *const Pending) bool {
@@ -363,6 +422,7 @@ fn opChar(op: Op) u8 {
         .yank => 'y',
         .indent => '>',
         .outdent => '<',
+        .reindent => '=',
         .lower => 'u',
         .upper => 'U',
         .toggle_case => '~',

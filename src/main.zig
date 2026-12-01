@@ -3,6 +3,8 @@ const build_options = @import("build_options");
 const tty = @import("term/tty.zig");
 const loop = @import("loop.zig");
 const Editor = @import("editor.zig").Editor;
+const config = @import("config/config.zig");
+const language = @import("syntax/language.zig");
 
 pub fn main(init: std.process.Init) !void {
     var args = init.minimal.args.iterate();
@@ -18,11 +20,54 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var ed = try Editor.init(init.gpa, init.io, arg);
+    const arena = init.arena.allocator();
+    const runtime = try runtimeDirs(arena, init.io, init.environ_map);
+    var errors: std.ArrayList([]const u8) = .empty;
+    const cfg = try config.load(arena, init.io, try configDirs(arena, init.environ_map), runtime, &errors);
+    var ldiag: language.Diagnostic = .{};
+    const langs = language.Languages.init(init.gpa, init.io, runtime, cfg.dir, &ldiag) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => blk: {
+            // The user's languages.toml is wrong: report it and use the runtime's.
+            try errors.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: {s}", .{ ldiag.path, ldiag.line, @errorName(err) }));
+            break :blk try language.Languages.init(init.gpa, init.io, runtime, null, &ldiag);
+        },
+    };
+    var queue = try loop.Queue.init(init.io);
+    defer queue.deinit(init.gpa);
+    var ed = try Editor.init(init.gpa, init.io, arg, &cfg, langs, &queue);
     defer ed.deinit();
+    if (errors.items.len > 0) {
+        try ed.setMessage(true, "{s}{s}", .{ errors.items[0], if (errors.items.len > 1) " (and more)" else "" });
+    }
     var term = try tty.Tty.init();
     defer term.deinit();
-    try loop.run(init.gpa, &term, &ed);
+    try loop.run(init.gpa, &term, &ed, &queue);
+}
+
+/// Config directory candidates in order: $XDG_CONFIG_HOME/sif (or
+/// ~/.config/sif), then /etc/sif. The first that exists is used.
+fn configDirs(arena: std.mem.Allocator, env: *const std.process.Environ.Map) ![]const []const u8 {
+    var dirs: std.ArrayList([]const u8) = .empty;
+    if (env.get("XDG_CONFIG_HOME")) |x| {
+        try dirs.append(arena, try std.fs.path.join(arena, &.{ x, "sif" }));
+    } else if (env.get("HOME")) |home| {
+        try dirs.append(arena, try std.fs.path.join(arena, &.{ home, ".config/sif" }));
+    }
+    try dirs.append(arena, "/etc/sif");
+    return dirs.items;
+}
+
+/// Runtime directories in lookup order (DESIGN.md §5). Each grammar and
+/// query file is looked up in them in turn, so a user directory can add
+/// languages to the installed runtime.
+fn runtimeDirs(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) ![]const []const u8 {
+    var dirs: std.ArrayList([]const u8) = .empty;
+    if (env.get("SIF_RUNTIME")) |d| try dirs.append(arena, d);
+    if (env.get("HOME")) |home| try dirs.append(arena, try std.fs.path.join(arena, &.{ home, ".config/sif/runtime" }));
+    const exe = try std.process.executablePathAlloc(io, arena);
+    try dirs.append(arena, try std.fs.path.join(arena, &.{ std.fs.path.dirname(exe).?, "../share/sif/runtime" }));
+    return dirs.items;
 }
 
 test {
@@ -42,5 +87,11 @@ test {
     _ = @import("buffer/case.zig");
     _ = @import("buffer/marks.zig");
     _ = @import("vim/textobjects.zig");
+    _ = @import("vim/surround.zig");
+    _ = @import("config/toml.zig");
+    _ = @import("config/theme.zig");
+    _ = @import("config/config.zig");
     _ = @import("editor.zig");
+    _ = @import("syntax/language.zig");
+    _ = @import("syntax/syntax.zig");
 }

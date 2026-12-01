@@ -1,23 +1,8 @@
-const Color = @import("render/grid.zig").Color;
+//! Settings that are not in the config yet.
 
 pub const esc_timeout_ms = 25;
+/// Files larger than this are parsed on a worker so the first frame does
+/// not wait for the tree. Parsing takes about 130 ms per MB.
+pub const background_parse_bytes = 128 * 1024;
+/// How wide a tab is drawn.
 pub const tab_width = 4;
-
-pub const theme = struct {
-    pub const text: Color = .default;
-    pub const background: Color = .default;
-    pub const cursor_line: Color = .{ .rgb = 0x24272e };
-    pub const search: Color = .{ .rgb = 0x3e4452 };
-    pub const gutter: Color = .{ .rgb = 0x5c6370 };
-    pub const gutter_current: Color = .{ .rgb = 0xabb2bf };
-    pub const status_fg: Color = .{ .rgb = 0xabb2bf };
-    pub const status_bg: Color = .{ .rgb = 0x2c313a };
-    pub const mode_fg: Color = .{ .rgb = 0x1e2127 };
-    pub const mode_normal: Color = .{ .rgb = 0x61afef };
-    pub const mode_insert: Color = .{ .rgb = 0x98c379 };
-    pub const mode_visual: Color = .{ .rgb = 0xc678dd };
-    pub const mode_replace: Color = .{ .rgb = 0xe06c75 };
-    pub const selection: Color = .{ .rgb = 0x2f4a6d };
-    pub const special: Color = .{ .rgb = 0x5c6370 };
-    pub const err: Color = .{ .rgb = 0xe06c75 };
-};

@@ -3,7 +3,6 @@ const Buffer = @import("../buffer/buffer.zig").Buffer;
 const grapheme = @import("../buffer/grapheme.zig");
 const motions = @import("motions.zig");
 const case = @import("../buffer/case.zig");
-const tab_width = @import("../defaults.zig").tab_width;
 const Range = motions.Range;
 
 /// The bytes an operator acts on. A linewise region runs from the start of
@@ -82,28 +81,52 @@ pub fn change(b: *Buffer, reg: Region) !usize {
     return reg.start;
 }
 
+/// One level of indent: a tab, which shows `tab_width` columns wide, or
+/// spaces (`unit`, as in Helix's languages.toml).
+pub const Indent = struct {
+    tab_width: usize = 4,
+    unit: []const u8 = "\t",
+};
+
 /// `>` and `<` on lines `first..last`: add or remove `times` indent levels.
-/// Indent is rebuilt as tabs, then spaces for any remainder. Empty lines
-/// stay empty. Returns where the cursor goes.
-pub fn shift(b: *Buffer, first: usize, last: usize, outdent: bool, times: u32) !usize {
+/// With a tab unit, indent is rebuilt as tabs, then spaces for any
+/// remainder; with a spaces unit, as spaces. Empty lines stay empty.
+/// Returns where the cursor goes.
+pub fn shift(b: *Buffer, first: usize, last: usize, outdent: bool, times: u32, ind: Indent) !usize {
+    const tabs_unit = std.mem.eql(u8, ind.unit, "\t");
+    const width = if (tabs_unit) ind.tab_width else ind.unit.len;
     for (first..last + 1) |n| {
         const text = try b.line(n);
         if (text.len == 0) continue;
         var i: usize = 0;
         var cols: usize = 0;
         while (i < text.len and (text[i] == ' ' or text[i] == '\t')) : (i += 1) {
-            cols = if (text[i] == '\t') cols + tab_width - cols % tab_width else cols + 1;
+            cols = if (text[i] == '\t') cols + ind.tab_width - cols % ind.tab_width else cols + 1;
         }
-        const step = tab_width * times;
+        const step = width * times;
         const new_cols = if (outdent) cols -| step else cols + step;
         var indent: [256]u8 = undefined;
-        const tabs = @min(new_cols / tab_width, indent.len);
-        const spaces = @min(new_cols % tab_width, indent.len - tabs);
+        const tabs = if (tabs_unit) @min(new_cols / ind.tab_width, indent.len) else 0;
+        const spaces = @min(new_cols - tabs * ind.tab_width, indent.len - tabs);
         @memset(indent[0..tabs], '\t');
         @memset(indent[tabs..][0..spaces], ' ');
         const start = b.lineStart(n);
         try b.delete(start, start + i);
         try b.insert(start, indent[0 .. tabs + spaces]);
+    }
+    return motions.firstNonBlankOf(b, first);
+}
+
+/// `=` on lines `first..`: sets each line's indent to `levels[i]` units,
+/// leaving lines with no level alone. Returns where the cursor goes.
+pub fn setIndent(b: *Buffer, first: usize, levels: []const ?u32, unit: []const u8) !usize {
+    for (levels, first..) |level, n| {
+        const count = level orelse continue;
+        const text = try b.line(n);
+        const old = std.mem.indexOfNone(u8, text, " \t") orelse text.len;
+        const start = b.lineStart(n);
+        try b.delete(start, start + old);
+        for (0..count) |_| try b.insert(start, unit);
     }
     return motions.firstNonBlankOf(b, first);
 }
@@ -288,12 +311,19 @@ fn expectText(b: *const Buffer, expected: []const u8) !void {
 test "shift" {
     var b = try Buffer.initBytes(testing.allocator, "a\n\n  b\n\t\tc");
     defer b.deinit(testing.io);
-    try testing.expectEqual(@as(usize, 1), try shift(&b, 0, 2, false, 1));
+    try testing.expectEqual(@as(usize, 1), try shift(&b, 0, 2, false, 1, .{}));
     try expectText(&b, "\ta\n\n\t  b\n\t\tc");
-    _ = try shift(&b, 2, 3, true, 1);
+    _ = try shift(&b, 2, 3, true, 1, .{});
     try expectText(&b, "\ta\n\n  b\n\tc");
-    _ = try shift(&b, 0, 3, true, 2);
+    _ = try shift(&b, 0, 3, true, 2, .{});
     try expectText(&b, "a\n\nb\nc");
+
+    // A spaces unit: a tab counts its width, and indent becomes spaces.
+    _ = try shift(&b, 0, 3, false, 1, .{ .unit = "  " });
+    try expectText(&b, "  a\n\n  b\n  c");
+    try b.insert(b.lineStart(3), "\t");
+    _ = try shift(&b, 3, 3, true, 1, .{ .unit = "  " });
+    try expectText(&b, "  a\n\n  b\n    c");
 }
 
 test "change case" {

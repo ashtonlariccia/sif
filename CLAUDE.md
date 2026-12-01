@@ -11,7 +11,7 @@ Read `docs/DESIGN.md` before you write any code. It is the source of truth for a
 - **Zig 0.17, pinned** through `flake.nix` (`zig_0_17`, `zls_0_17`). Run `nix develop` to get the toolchain.
 - 0.16 broke a lot of the standard library and 0.17 keeps those changes. It has the `std.Io` interface, and `main` takes `std.process.Init` ("juicy main"). Most Zig code you've seen is 0.15 or older (`std.io.getStdOut()`, `GeneralPurposeAllocator` boilerplate in main, and so on). **Don't write from memory.** When you're unsure of an API, look in the 0.17 std source at the `std_dir` that `zig env` prints.
 - For terminal and event-loop syscalls (`poll`, `signalfd`, `eventfd`, `ioctl` for the window size, `termios`), call `std.os.linux` directly. v1 runs on **Linux only**.
-- Tree-sitter: link nixpkgs' `libtree-sitter` and import its header with `@cImport`. Don't vendor it or write bindings.
+- Tree-sitter: link nixpkgs' `libtree-sitter` and import its header through `b.addTranslateC` (`src/syntax/c.h`, imported as `c`); 0.17 has no `@cImport`. Don't vendor it or write bindings.
 
 ## Hard rules
 
@@ -43,7 +43,7 @@ nix build                   # system package: bin/sf + share/sif/runtime
 
 - Cold start to first frame on a 1 MB file: **< 30 ms** (ReleaseFast). Measure with `hyperfine`.
 - Keypress to written frame: **< 1 ms** typical, never > 16 ms.
-- Resident memory with a 1 MB file open and no LSP: **< 20 MB**.
+- Resident memory with a 1 MB file open and no LSP: **< 20 MB** without highlighting. With highlighting the syntax tree alone is about 35 MB per MB of source; the budget for highlighted files is set after the stress tests.
 - Report these numbers in each milestone summary.
 
 ## Style

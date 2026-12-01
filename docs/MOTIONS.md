@@ -27,7 +27,7 @@ The list below is a starting draft of common vim commands, all unchecked. Check 
 - [x] `cc yy`
 - [x] `D C Y` (`Y` is `yy`)
 - [x] `> <` (indent with one tab)
-- [ ] `=` (M4, needs tree-sitter indents)
+- [x] `=` (M4, needs tree-sitter indents)
 - [x] `gu gU g~ ~`
 - [x] `x`
 - [x] `X s S r R`
@@ -39,8 +39,13 @@ The list below is a starting draft of common vim commands, all unchecked. Check 
 - [x] `is as ip ap`
 - [x] `i( a( i[ a[ i{ a{ i< a<` (+ `ib ab iB aB`)
 - [x] `i" a" i' a' i\` a\``
-- [ ] `it at` (tags, M4 via tree-sitter)
+- [x] `it at` (tags, M4 via tree-sitter)
 - [ ] tree-sitter: `if af` (function), `ic ac` (class), `ia aa` (argument), `]f [f` jumps — *borrowed behavior, vim-style keys*
+
+## Surround (vim-surround, see its `:h surround`)
+- [x] `ds{target}` `cs{target}{replacement}`: targets `( ) b { } B [ ] r < > a`, `' " `` ` ``, `t`; an opening bracket also trims the white space inside
+- [x] `ys{motion}{replacement}` `yss{replacement}`, visual `S{replacement}` (linewise puts the marks on their own lines)
+- [ ] replacements that prompt: `t` `<` (tags), `f` `F` (function call); and `yS` `ySS` `cS` `gS`, insert-mode `<C-g>s`
 
 ## Insert entry
 - [x] `i a I A o O`
@@ -50,9 +55,10 @@ The list below is a starting draft of common vim commands, all unchecked. Check 
 
 ## Visual
 - [x] `v V`
-- [ ] `<C-v>`
-- [ ] `o` (swap ends), `gv`
-- [ ] visual-block `I A`
+- [x] `<C-v>`
+- [x] `o` (swap ends), `gv`
+- [x] visual `u` `U`
+- [x] visual-block `I A`
 
 ## Edit / history
 - [x] `u <C-r>`
@@ -72,5 +78,8 @@ The list below is a starting draft of common vim commands, all unchecked. Check 
 - [ ] `gd` go-to-definition (LSP)
 - [ ] `K` hover (LSP)
 
+## Clipboard (not vim: the terminal convention)
+- [x] Ctrl+Shift+C: copy the visual selection, or the cursor's line, to the system clipboard (OSC 52); the registers are not touched
+- [x] Ctrl+Shift+V: the terminal's paste (bracketed paste), inserted as is in every mode
+
 ## Proposed
-- visual `u` `U`: lowercase and uppercase the selection (vim's visual forms of `gu` `gU`). Without them, `u` in visual mode does nothing.

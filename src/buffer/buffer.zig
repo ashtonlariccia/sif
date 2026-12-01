@@ -6,6 +6,19 @@ const Lines = @import("lines.zig").Lines;
 const undo = @import("undo.zig");
 const Marks = @import("marks.zig").Marks;
 
+/// A text change, kept for the syntax tree until it is applied. Points are
+/// rows and byte columns before (`old_end`) and after (`new_end`) the change.
+pub const Edit = struct {
+    start: usize,
+    old_end: usize,
+    new_end: usize,
+    start_point: Point,
+    old_end_point: Point,
+    new_end_point: Point,
+};
+
+pub const Point = struct { row: usize, col: usize };
+
 /// One open document. Owns the file mapping, the piece table and the line index.
 pub const Buffer = struct {
     gpa: Allocator,
@@ -28,6 +41,8 @@ pub const Buffer = struct {
     id: u64 = 0,
     next_id: u64 = 1,
     saved_id: u64 = 0,
+    /// Changes since the syntax tree last caught up.
+    edits: std.ArrayList(Edit) = .empty,
 
     /// Opens `path`, or starts an empty buffer for it if it does not exist.
     pub fn open(gpa: Allocator, io: Io, path: []const u8) !Buffer {
@@ -92,6 +107,7 @@ pub const Buffer = struct {
         b.scratch.deinit(b.gpa);
         b.history.deinit(b.gpa);
         b.marks.deinit(b.gpa);
+        b.edits.deinit(b.gpa);
         if (b.map) |*m| {
             const file = m.file;
             m.destroy(io);
@@ -165,6 +181,11 @@ pub const Buffer = struct {
         return b.table.slice(b.gpa, b.lineStart(n), b.lineEnd(n), &b.scratch);
     }
 
+    fn pointAt(b: *const Buffer, pos: usize) Point {
+        const row = b.lineOf(pos);
+        return .{ .row = row, .col = pos - b.lineStart(row) };
+    }
+
     pub fn isModified(b: *const Buffer) bool {
         return b.id != b.saved_id;
     }
@@ -207,6 +228,29 @@ pub const Buffer = struct {
         try to.append(b.gpa, current);
         const s = from.pop().?;
         defer s.deinit(b.gpa);
+        try b.edits.ensureUnusedCapacity(b.gpa, 1);
+        // Pieces never change once made, so the pieces the two states share
+        // at the start and end hold the same text, and the rest is one edit.
+        const old = b.table.pieces.items;
+        const Piece = @import("piece_table.zig").Piece;
+        var front: usize = 0;
+        var prefix: usize = 0;
+        while (front < old.len and front < s.pieces.len and std.meta.eql(old[front], s.pieces[front])) : (front += 1) prefix += old[front].len;
+        var back: usize = 0;
+        var suffix: usize = 0;
+        while (back < old.len - front and back < s.pieces.len - front) : (back += 1) {
+            const p: Piece = old[old.len - 1 - back];
+            if (!std.meta.eql(p, s.pieces[s.pieces.len - 1 - back])) break;
+            suffix += p.len;
+        }
+        var edit: Edit = .{
+            .start = prefix,
+            .old_end = b.table.len - suffix,
+            .new_end = s.len - suffix,
+            .start_point = b.pointAt(prefix),
+            .old_end_point = b.pointAt(b.table.len - suffix),
+            .new_end_point = undefined,
+        };
         b.table.pieces.clearRetainingCapacity();
         try b.table.pieces.appendSlice(b.gpa, s.pieces);
         b.table.len = s.len;
@@ -215,6 +259,8 @@ pub const Buffer = struct {
         b.id = s.id;
         try b.lines.rebuild(b.gpa, &b.table);
         b.marks.clamp(b.table.len);
+        edit.new_end_point = b.pointAt(edit.new_end);
+        b.edits.appendAssumeCapacity(edit);
         b.step_saved = false;
         return s.cursor;
     }
@@ -229,6 +275,21 @@ pub const Buffer = struct {
 
     pub fn insert(b: *Buffer, pos: usize, text: []const u8) !void {
         try b.beforeEdit();
+        try b.edits.ensureUnusedCapacity(b.gpa, 1);
+        const start = b.pointAt(pos);
+        var end = start;
+        if (std.mem.lastIndexOfScalar(u8, text, '\n')) |nl| {
+            end.row += std.mem.count(u8, text, "\n");
+            end.col = text.len - nl - 1;
+        } else end.col += text.len;
+        b.edits.appendAssumeCapacity(.{
+            .start = pos,
+            .old_end = pos,
+            .new_end = pos + text.len,
+            .start_point = start,
+            .old_end_point = start,
+            .new_end_point = end,
+        });
         try b.table.insert(b.gpa, pos, text);
         try b.lines.inserted(b.gpa, pos, text);
         b.marks.inserted(pos, text.len);
@@ -237,6 +298,16 @@ pub const Buffer = struct {
 
     pub fn delete(b: *Buffer, start: usize, end: usize) !void {
         try b.beforeEdit();
+        try b.edits.ensureUnusedCapacity(b.gpa, 1);
+        const start_point = b.pointAt(start);
+        b.edits.appendAssumeCapacity(.{
+            .start = start,
+            .old_end = end,
+            .new_end = start,
+            .start_point = start_point,
+            .old_end_point = b.pointAt(end),
+            .new_end_point = start_point,
+        });
         try b.table.delete(b.gpa, start, end);
         b.lines.deleted(start, end);
         b.marks.deleted(start, end);

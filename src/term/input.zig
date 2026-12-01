@@ -24,6 +24,9 @@ pub const Code = union(enum) {
     insert,
     delete,
     f: u8,
+    /// Text pasted in insert mode, `len` bytes of it, as kept for `.` to
+    /// replay. Never decoded from the terminal; see `Parsed.paste_start`.
+    paste: u32,
 };
 
 pub const Key = struct {
@@ -37,7 +40,13 @@ pub const Parsed = union(enum) {
     partial,
     /// Bytes that are not a key (unknown sequence, invalid UTF-8, terminal reply).
     skip: usize,
+    /// Bracketed paste begins (`ESC [ 200 ~`, `len` bytes); the text runs up
+    /// to `paste_end`.
+    paste_start: usize,
 };
+
+/// Ends a bracketed paste.
+pub const paste_end = "\x1b[201~";
 
 pub fn parse(bytes: []const u8) Parsed {
     std.debug.assert(bytes.len > 0);
@@ -51,6 +60,8 @@ pub fn parse(bytes: []const u8) Parsed {
                 .key => |k| key(k.key.code, withAlt(k.key.mods), k.len + 1),
                 .partial => .partial,
                 .skip => |n| .{ .skip = n + 1 },
+                // An Esc just before a paste is the Esc key.
+                .paste_start => key(.esc, .{}, 1),
             },
         };
     }
@@ -131,6 +142,7 @@ fn parseCsi(bytes: []const u8) Parsed {
         'S' => .{ .f = 4 },
         'Z' => return key(.tab, .{ .shift = true }, len),
         '~' => switch (first orelse return .{ .skip = len }) {
+            200 => return .{ .paste_start = len },
             1, 7 => .home,
             2 => .insert,
             3 => .delete,
@@ -221,6 +233,7 @@ test "legacy csi and ss3" {
     try expectKey("\x1bOF", .end, .{});
     try expectKey("\x1bOP", .{ .f = 1 }, .{});
     try expectKey("\x1b[3~", .delete, .{});
+    try testing.expectEqual(Parsed{ .paste_start = 6 }, parse("\x1b[200~hello"));
     try expectKey("\x1b[5;3~", .page_up, .{ .alt = true });
     try expectKey("\x1b[15~", .{ .f = 5 }, .{});
     try expectKey("\x1b[24~", .{ .f = 12 }, .{});

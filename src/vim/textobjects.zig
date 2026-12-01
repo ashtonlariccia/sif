@@ -9,7 +9,7 @@ const Walker = motions.Walker;
 const Range = motions.Range;
 const Error = motions.Error;
 
-pub const Kind = enum { word, big_word, sentence, paragraph, paren, bracket, brace, angle, double_quote, single_quote, backtick };
+pub const Kind = enum { word, big_word, sentence, paragraph, paren, bracket, brace, angle, double_quote, single_quote, backtick, tag };
 
 /// The object named by the key after `i` or `a`.
 pub fn fromKey(c: u8) ?Kind {
@@ -25,6 +25,7 @@ pub fn fromKey(c: u8) ?Kind {
         '"' => .double_quote,
         '\'' => .single_quote,
         '`' => .backtick,
+        't' => .tag,
         else => null,
     };
 }
@@ -42,6 +43,8 @@ pub fn select(b: *Buffer, pos: usize, kind: Kind, inner: bool, count: u32) Error
         .double_quote => quote(b, pos, count, inner, '"'),
         .single_quote => quote(b, pos, count, inner, '\''),
         .backtick => quote(b, pos, count, inner, '`'),
+        // Tag blocks come from the syntax tree; see Editor.selectObject.
+        .tag => unreachable,
     };
 }
 

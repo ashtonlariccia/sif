@@ -4,8 +4,8 @@ const linux = std.os.linux;
 pub const in_fd: linux.fd_t = 0;
 pub const out_fd: linux.fd_t = 1;
 
-const enter_seq = "\x1b[?1049h\x1b[?25l";
-const leave_seq = "\x1b[0 q\x1b[?25h\x1b[?1049l";
+const enter_seq = "\x1b[?1049h\x1b[?25l\x1b[?2004h";
+const leave_seq = "\x1b]112\x07\x1b[?2004l\x1b[0 q\x1b[?25h\x1b[?1049l";
 const kitty_on = "\x1b[>1u";
 const kitty_off = "\x1b[<u";
 // Kitty flags query, then primary device attributes. Every terminal answers

@@ -10,10 +10,21 @@ const input = @import("term/input.zig");
 const motions = @import("vim/motions.zig");
 const operators = @import("vim/operators.zig");
 const textobjects = @import("vim/textobjects.zig");
+const surround = @import("vim/surround.zig");
 const pending = @import("vim/pending.zig");
 const search = @import("vim/search.zig");
 const command_line = @import("vim/command_line.zig");
-const tab_width = @import("defaults.zig").tab_width;
+const defaults = @import("defaults.zig");
+const tab_width = defaults.tab_width;
+const language = @import("syntax/language.zig");
+const config = @import("config/config.zig");
+const syntax = @import("syntax/syntax.zig");
+const Syntax = syntax.Syntax;
+const loop = @import("loop.zig");
+
+/// What `run` and `repeat`, which call each other, can fail with: typing
+/// updates the syntax tree for auto-pairs.
+const Error = Allocator.Error || error{ParseFailed};
 
 pub const Mode = enum { normal, insert, replace, visual, command, search };
 
@@ -39,6 +50,18 @@ pub const Editor = struct {
     gpa: Allocator,
     io: Io,
     buf: Buffer,
+    config: *const config.Config = &config.default,
+    langs: language.Languages = .{},
+    /// The buffer's language, as an index into `langs.infos`, whether or
+    /// not its grammar is installed.
+    lang: ?usize = null,
+    /// The buffer's syntax tree; null when its language is unknown or not installed.
+    syntax: ?Syntax = null,
+    /// Where workers post their results; null in tests, which then parse on
+    /// the main thread.
+    queue: ?*loop.Queue = null,
+    /// The buffer's language while it loads on a worker.
+    waiting_lang: ?usize = null,
     cursor: motions.Cursor = .{ .pos = 0, .want = 0 },
     mode: Mode = .normal,
     pending: pending.Pending = .{},
@@ -83,6 +106,9 @@ pub const Editor = struct {
 
     /// Where the current insert or replace session started, for <C-w> and <C-u>.
     insert_start: usize = 0,
+    /// Where the indent added to a new line ends, until something else is
+    /// typed; vim removes it if the line stays blank.
+    auto_indent: ?usize = null,
     /// What replace mode overwrote, so Backspace can put it back: for each
     /// typed character, how many bytes it inserted and the bytes it replaced.
     replaced: std.ArrayList(struct { inserted: usize, original: usize }) = .empty,
@@ -93,13 +119,39 @@ pub const Editor = struct {
     last_change: ?pending.Command = null,
     change_keys: std.ArrayList(input.Key) = .empty,
     replaying: bool = false,
+    /// Text pasted during the last change's insert session; `.paste` keys in
+    /// `change_keys` take their bytes from it in order.
+    change_paste: std.ArrayList(u8) = .empty,
+    paste_replayed: usize = 0,
 
-    pub fn init(gpa: Allocator, io: Io, path: ?[]const u8) !Editor {
+    /// Text for the system clipboard, sent by the loop (OSC 52).
+    clipboard: std.ArrayList(u8) = .empty,
+
+    /// Takes ownership of `langs`; `cfg` must outlive the editor.
+    pub fn init(gpa: Allocator, io: Io, path: ?[]const u8, cfg: *const config.Config, langs: language.Languages, queue: ?*loop.Queue) !Editor {
+        var ls = langs;
+        errdefer ls.deinit(gpa);
         const buf = if (path) |p| try Buffer.open(gpa, io, p) else try Buffer.initBytes(gpa, "");
-        return .{ .gpa = gpa, .io = io, .buf = buf };
+        ls.queue = queue;
+        ls.theme = &cfg.theme;
+        var ed: Editor = .{ .gpa = gpa, .io = io, .buf = buf, .config = cfg, .langs = ls, .queue = queue };
+        errdefer ed.deinit();
+        try ed.loadSyntax();
+        return ed;
     }
 
     pub fn deinit(ed: *Editor) void {
+        if (ed.syntax) |*s| s.deinit();
+        ed.langs.deinit(ed.gpa);
+        // Every worker has been joined; free what they posted that was not taken.
+        if (ed.queue) |q| {
+            for (q.items.items) |m| switch (m) {
+                .parsed => |p| syntax.deleteTree(p.tree),
+                // A failed load left nothing to free.
+                .loaded => |l| if (l.result catch null) |lang| language.Languages.discard(ed.gpa, lang),
+            };
+            q.items.clearRetainingCapacity();
+        }
         ed.buf.deinit(ed.io);
         ed.cmdline.deinit(ed.gpa);
         ed.message.deinit(ed.gpa);
@@ -109,9 +161,14 @@ pub const Editor = struct {
         ed.matches.deinit(ed.gpa);
         ed.replaced.deinit(ed.gpa);
         ed.replaced_bytes.deinit(ed.gpa);
+        ed.change_paste.deinit(ed.gpa);
+        ed.clipboard.deinit(ed.gpa);
     }
 
     pub fn handleKey(ed: *Editor, key: input.Key) !void {
+        // Ctrl+Shift+C copies to the system clipboard, apart from the registers.
+        const m = key.mods;
+        if (key.code == .char and key.code.char == 'c' and m.ctrl and m.shift and !m.alt and !m.super and ed.mode != .command and ed.mode != .search) return ed.copy();
         switch (ed.mode) {
             .normal => if (ed.pending.feed(key, false)) |cmd| try ed.run(cmd),
             .visual => {
@@ -126,6 +183,68 @@ pub const Editor = struct {
         }
     }
 
+    /// Ctrl+Shift+C: the visual selection, or else the cursor's line, goes
+    /// to the system clipboard. The registers are not touched.
+    fn copy(ed: *Editor) !void {
+        const b = &ed.buf;
+        ed.clipboard.clearRetainingCapacity();
+        if (ed.mode == .visual) {
+            const reg = try ed.selection();
+            try ed.clipboard.appendSlice(ed.gpa, try b.table.slice(ed.gpa, reg.start, reg.end, &b.scratch));
+            if (reg.linewise) try ed.clipboard.append(ed.gpa, '\n');
+            ed.mode = .normal;
+            ed.cursor.pos = try motions.clampNormal(b, reg.start);
+            try ed.resetWant();
+        } else {
+            try ed.clipboard.appendSlice(ed.gpa, try b.line(b.lineOf(ed.cursor.pos)));
+            try ed.clipboard.append(ed.gpa, '\n');
+        }
+    }
+
+    /// A bracketed paste (the terminal's Ctrl+Shift+V), inserted as is:
+    /// at the cursor in insert, replace and normal mode, over the selection
+    /// in visual mode, and its first line into a `:` or `/` prompt.
+    pub fn paste(ed: *Editor, raw: []const u8) !void {
+        const b = &ed.buf;
+        // Terminals send line breaks as \r.
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(ed.gpa);
+        var i: usize = 0;
+        while (i < raw.len) : (i += 1) {
+            if (raw[i] == '\r') {
+                if (i + 1 < raw.len and raw[i + 1] == '\n') i += 1;
+                try text.append(ed.gpa, '\n');
+            } else try text.append(ed.gpa, raw[i]);
+        }
+        if (text.items.len == 0) return;
+        switch (ed.mode) {
+            .insert, .replace => {
+                if (!ed.replaying) {
+                    try ed.change_keys.append(ed.gpa, .{ .code = .{ .paste = @intCast(text.items.len) } });
+                    try ed.change_paste.appendSlice(ed.gpa, text.items);
+                }
+                try ed.insertText(text.items);
+            },
+            .normal, .visual => {
+                var at = ed.cursor.pos;
+                b.startStep(ed.cursor.pos);
+                if (ed.mode == .visual) {
+                    const reg = try ed.selection();
+                    try b.delete(reg.start, reg.end);
+                    at = reg.start;
+                    ed.mode = .normal;
+                }
+                try b.insert(at, text.items);
+                ed.cursor.pos = try motions.clampNormal(b, at + text.items.len - 1);
+                try ed.resetWant();
+            },
+            .command, .search => {
+                const line = text.items[0 .. std.mem.indexOfScalar(u8, text.items, '\n') orelse text.items.len];
+                try ed.cmdline.appendSlice(ed.gpa, line);
+            },
+        }
+    }
+
     pub fn setMessage(ed: *Editor, is_error: bool, comptime fmt: []const u8, args: anytype) !void {
         ed.message.clearRetainingCapacity();
         try ed.message.print(ed.gpa, fmt, args);
@@ -135,6 +254,10 @@ pub const Editor = struct {
     /// Replaces the buffer with `path`.
     pub fn open(ed: *Editor, path: []const u8) !void {
         const buf = try Buffer.open(ed.gpa, ed.io, path);
+        if (ed.syntax) |*s| s.deinit();
+        ed.syntax = null;
+        ed.waiting_lang = null;
+        ed.lang = null;
         ed.buf.deinit(ed.io);
         ed.buf = buf;
         // Match positions and counts belong to the old buffer.
@@ -143,6 +266,59 @@ pub const Editor = struct {
         ed.cursor = .{ .pos = 0, .want = 0 };
         ed.top = 0;
         ed.left = 0;
+        try ed.loadSyntax();
+    }
+
+    /// Parses the buffer if its file type has a grammar. A grammar or query
+    /// that fails to load is reported, and the text is shown unhighlighted.
+    fn loadSyntax(ed: *Editor) !void {
+        const index = ed.langs.forPath(ed.buf.path orelse return) orelse return;
+        ed.lang = index;
+        switch (try ed.langs.get(ed.gpa, ed.io, index)) {
+            .ready => |l| ed.syntax = try Syntax.init(ed.gpa, l, &ed.buf, ed.queue),
+            .loading => ed.waiting_lang = index,
+            .missing => try ed.setMessage(true, "no grammar for {s}", .{ed.langs.infos[index].name}),
+        }
+    }
+
+    /// One level of indent for the buffer's language, from languages.toml;
+    /// a tab without one.
+    fn indentUnit(ed: *const Editor) operators.Indent {
+        const i = ed.langs.infos[ed.lang orelse return .{}].indent;
+        return .{ .tab_width = i.tab_width, .unit = i.unit };
+    }
+
+    /// Brings the syntax tree up to date with the buffer's edits.
+    pub fn updateSyntax(ed: *Editor) !void {
+        if (ed.syntax) |*s| return s.update(&ed.buf);
+        ed.buf.edits.clearRetainingCapacity();
+    }
+
+    pub fn handleMessage(ed: *Editor, msg: loop.Message) !void {
+        switch (msg) {
+            .parsed => |p| {
+                const taken = if (ed.syntax) |*s| try s.receive(p.id, p.tree) else false;
+                // The parse was for a buffer that has since been closed.
+                if (!taken) syntax.deleteTree(p.tree);
+            },
+            .loaded => |l| {
+                const name = ed.langs.infos[l.index].name;
+                const lang = ed.langs.finish(l.index, l.result) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return ed.setMessage(true, "{s}: {s}", .{ name, @errorName(err) }),
+                };
+                if (ed.waiting_lang == l.index) {
+                    ed.waiting_lang = null;
+                    const lg = lang orelse return ed.setMessage(true, "no grammar for {s}", .{name});
+                    // The tree starts from the text as it is now.
+                    ed.buf.edits.clearRetainingCapacity();
+                    ed.syntax = try Syntax.init(ed.gpa, lg, &ed.buf, ed.queue);
+                } else if (ed.syntax) |*s| {
+                    // An injected language: draw it.
+                    s.styles_range = null;
+                }
+            },
+        }
     }
 
     /// Moves to the first non-blank of line `n` (`:{n}`), recording a jump.
@@ -199,7 +375,7 @@ pub const Editor = struct {
         return .{ .start = lo, .end = end, .linewise = false };
     }
 
-    fn run(ed: *Editor, cmd: pending.Command) Allocator.Error!void {
+    fn run(ed: *Editor, cmd: pending.Command) Error!void {
         switch (cmd) {
             .target => |t| try ed.runTarget(t.op, t.target, t.args),
             .insert => |kind| {
@@ -273,8 +449,39 @@ pub const Editor = struct {
                 ed.message.clearRetainingCapacity();
                 ed.mode = .visual;
             },
+            .surround => |s| {
+                const b = &ed.buf;
+                const pair = (if (s.target == 't') try ed.tagPair(s.count) else try surround.find(b, ed.cursor.pos, s.target, s.count)) orelse return;
+                b.startStep(ed.cursor.pos);
+                ed.record(cmd);
+                ed.cursor.pos = if (s.with) |w| try surround.change(b, pair, surround.marks(w).?) else try surround.delete(b, pair);
+                try ed.resetWant();
+            },
+            .surround_add => |s| {
+                const b = &ed.buf;
+                const r = try ed.targetRange(s.target, s.args) orelse return;
+                var reg = try operators.region(b, r);
+                // `yss` and other linewise motions leave out the leading indent.
+                if (reg.linewise) reg.start = try motions.firstNonBlankOf(b, b.lineOf(reg.start));
+                // Trailing white space, as `w` and `W` take, stays outside.
+                while (reg.end > reg.start and (b.table.byteAt(reg.end - 1) == ' ' or b.table.byteAt(reg.end - 1) == '\t')) reg.end -= 1;
+                b.startStep(ed.cursor.pos);
+                ed.record(cmd);
+                ed.cursor.pos = try surround.add(b, reg.start, reg.end, surround.marks(s.ch).?);
+                try ed.resetWant();
+            },
             .visual => unreachable,
         }
+    }
+
+    /// The tags of the `count`th tag block around the cursor, as a pair for
+    /// `dst` and `cst`.
+    fn tagPair(ed: *Editor, count: u32) !?surround.Pair {
+        try ed.updateSyntax();
+        const s = if (ed.syntax) |*s| s else return null;
+        const outer = s.tagBlock(ed.cursor.pos, false, count) orelse return null;
+        const inner = s.tagBlock(ed.cursor.pos, true, count).?;
+        return .{ .open = .{ .start = outer[0], .end = inner[0] }, .close = .{ .start = inner[1], .end = outer[1] } };
     }
 
     fn openCommandLine(ed: *Editor) void {
@@ -287,7 +494,7 @@ pub const Editor = struct {
         switch (cmd) {
             .target => |t| {
                 if (t.target == .object) {
-                    const r = try textobjects.select(&ed.buf, ed.cursor.pos, t.target.object.kind, t.target.object.inner, t.args.count) orelse return;
+                    const r = try ed.selectObject(t.target.object.kind, t.target.object.inner, t.args.count) orelse return;
                     if (r.kind == .linewise) ed.visual_linewise = true;
                     const reg = try operators.region(&ed.buf, r);
                     ed.visual_anchor = reg.start;
@@ -359,6 +566,11 @@ pub const Editor = struct {
                 ed.cursor.pos = try motions.clampNormal(b, reg.start);
                 try ed.resetWant();
             },
+            .surround => |ch| {
+                const m = surround.marks(ch).?;
+                ed.cursor.pos = if (reg.linewise) try surround.addLines(b, first, last, m, ed.indentUnit()) else try surround.add(b, reg.start, reg.end, m);
+                try ed.resetWant();
+            },
         }
     }
 
@@ -366,6 +578,7 @@ pub const Editor = struct {
         if (ed.replaying) return;
         ed.last_change = cmd;
         ed.change_keys.clearRetainingCapacity();
+        ed.change_paste.clearRetainingCapacity();
     }
 
     fn isJump(target: pending.Target) bool {
@@ -425,7 +638,20 @@ pub const Editor = struct {
             },
             .indent, .outdent => {
                 const last = b.lineOf(if (reg.end > reg.start) reg.end - 1 else reg.end);
-                ed.cursor.pos = try operators.shift(b, b.lineOf(reg.start), @max(last, b.lineOf(reg.start)), op == .outdent, times);
+                ed.cursor.pos = try operators.shift(b, b.lineOf(reg.start), @max(last, b.lineOf(reg.start)), op == .outdent, times, ed.indentUnit());
+            },
+            .reindent => {
+                const first = b.lineOf(reg.start);
+                const last = @max(b.lineOf(if (reg.end > reg.start) reg.end - 1 else reg.end), first);
+                try ed.updateSyntax();
+                var arena = std.heap.ArenaAllocator.init(ed.gpa);
+                defer arena.deinit();
+                const levels = if (ed.syntax) |*s| try s.indentLevels(b, arena.allocator(), first, last) else null;
+                if (levels) |l| {
+                    ed.cursor.pos = try operators.setIndent(b, first, l, ed.indentUnit().unit);
+                } else {
+                    try ed.setMessage(true, "no indent rules for this file", .{});
+                }
             },
             .lower, .upper, .toggle_case => {
                 const mode: case.Mode = switch (op) {
@@ -438,6 +664,15 @@ pub const Editor = struct {
             },
         }
         try ed.resetWant();
+    }
+
+    /// The text object at the cursor. Tag blocks come from the syntax tree.
+    fn selectObject(ed: *Editor, kind: textobjects.Kind, inner: bool, count: u32) !?motions.Range {
+        if (kind != .tag) return textobjects.select(&ed.buf, ed.cursor.pos, kind, inner, count);
+        try ed.updateSyntax();
+        const s = if (ed.syntax) |*s| s else return null;
+        const r = s.tagBlock(ed.cursor.pos, inner, count) orelse return null;
+        return .{ .start = r[0], .end = r[1], .kind = .charwise, .inclusive = false };
     }
 
     fn targetRange(ed: *Editor, target: pending.Target, args: motions.Args) !?motions.Range {
@@ -461,7 +696,7 @@ pub const Editor = struct {
                 };
                 return motions.findChar(b, ed.cursor, args.count, kind, f.ch, true);
             },
-            .object => |o| textobjects.select(b, ed.cursor.pos, o.kind, o.inner, args.count),
+            .object => |o| ed.selectObject(o.kind, o.inner, args.count),
             .mark => |m| {
                 const pos = @min(b.marks.named[m.name - 'a'] orelse {
                     try ed.setMessage(true, "E20: Mark not set", .{});
@@ -636,7 +871,7 @@ pub const Editor = struct {
         try ed.resetWant();
     }
 
-    fn repeat(ed: *Editor, count: ?u32) Allocator.Error!void {
+    fn repeat(ed: *Editor, count: ?u32) Error!void {
         var cmd = ed.last_change orelse return;
         if (count) |c| switch (cmd) {
             .target => |*t| {
@@ -651,6 +886,7 @@ pub const Editor = struct {
             else => {},
         };
         ed.replaying = true;
+        ed.paste_replayed = 0;
         defer ed.replaying = false;
         if (cmd == .visual) {
             try ed.applyVisual(cmd.visual.action, cmd.visual.count, ed.visual_size);
@@ -677,11 +913,13 @@ pub const Editor = struct {
                 const end = b.lineEnd(n);
                 try b.insert(end, "\n");
                 ed.cursor.pos = end + 1;
+                try ed.indentLine(n + 1);
             },
             .O => {
                 const start = b.lineStart(n);
                 try b.insert(start, "\n");
                 ed.cursor.pos = start;
+                try ed.indentLine(n);
             },
             .gi => if (b.marks.last_insert) |p| {
                 ed.cursor.pos = @min(p, b.len());
@@ -696,6 +934,7 @@ pub const Editor = struct {
     /// character typed, like vim.
     fn leaveInsert(ed: *Editor) !void {
         const b = &ed.buf;
+        try ed.dropAutoIndent();
         b.marks.last_insert = ed.cursor.pos;
         ed.mode = .normal;
         const n = b.lineOf(ed.cursor.pos);
@@ -722,17 +961,63 @@ pub const Editor = struct {
         switch (key.code) {
             .esc => return ed.leaveInsert(),
             .left, .right, .up, .down => return ed.arrow(key.code, .{ .insert = .i }),
-            .enter => try ed.insertText("\n"),
+            .enter => try ed.newline(),
             .tab => try ed.insertText("\t"),
             .backspace => try ed.backspace(),
-            .char => |c| {
-                var utf8: [4]u8 = undefined;
-                const len = std.unicode.utf8Encode(c, &utf8) catch unreachable;
-                try ed.insertText(utf8[0..len]);
+            .delete => try ed.deleteForward(),
+            .paste => |len| {
+                const text = ed.change_paste.items[ed.paste_replayed..][0..len];
+                ed.paste_replayed += len;
+                try ed.insertText(text);
             },
+            .char => |c| try ed.typeChar(c),
             else => return,
         }
         try ed.resetWant();
+    }
+
+    /// Inserts `ch` with auto-pairs: typing a closing character in front of
+    /// the same one steps over it, and an opening bracket or quote gets its
+    /// closing one too, except inside strings and comments, and for a quote
+    /// after a word character.
+    fn typeChar(ed: *Editor, ch: u21) !void {
+        const b = &ed.buf;
+        const pos = ed.cursor.pos;
+        if (ch < 0x80) {
+            const byte: u8 = @intCast(ch);
+            const is_closer = byte == ')' or byte == ']' or byte == '}' or closing(byte) == byte;
+            if (is_closer and pos < b.len() and b.table.byteAt(pos) == byte) {
+                ed.cursor.pos += 1;
+                return;
+            }
+            if (closing(byte)) |close| {
+                try ed.updateSyntax();
+                const in_text = if (ed.syntax) |*s| s.inStringOrComment(pos) else false;
+                const start = b.lineStart(b.lineOf(pos));
+                const text = try b.line(b.lineOf(pos));
+                const after_word = close == byte and pos > start and isWordAt(text, grapheme.prev(text, pos - start));
+                if (!in_text and !after_word) {
+                    try ed.insertText(&.{ byte, close });
+                    ed.cursor.pos -= 1;
+                    return;
+                }
+            }
+        }
+        var utf8: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(ch, &utf8) catch unreachable;
+        try ed.insertText(utf8[0..len]);
+    }
+
+    /// The character auto-pairs inserts after `ch`, if it is an opening
+    /// bracket or a quote.
+    fn closing(ch: u8) ?u8 {
+        return switch (ch) {
+            '(' => ')',
+            '[' => ']',
+            '{' => '}',
+            '"', '\'', '`' => ch,
+            else => null,
+        };
     }
 
     /// An arrow key in insert or replace mode moves the cursor and, like vim,
@@ -764,20 +1049,104 @@ pub const Editor = struct {
         ed.record(restart);
     }
 
+    /// Enter in insert mode: breaks the line and indents the new one. Between
+    /// an empty pair of brackets the closing one goes on a line of its own,
+    /// like Helix.
+    fn newline(ed: *Editor) !void {
+        const b = &ed.buf;
+        try ed.dropAutoIndent();
+        const pos = ed.cursor.pos;
+        const between = pos > 0 and pos < b.len() and switch (b.table.byteAt(pos - 1)) {
+            '(' => b.table.byteAt(pos) == ')',
+            '[' => b.table.byteAt(pos) == ']',
+            '{' => b.table.byteAt(pos) == '}',
+            else => false,
+        };
+        try ed.insertText("\n");
+        if (between) {
+            const keep = ed.cursor.pos;
+            try ed.insertText("\n");
+            try ed.indentLine(b.lineOf(ed.cursor.pos));
+            ed.cursor.pos = keep;
+        }
+        try ed.indentLine(b.lineOf(ed.cursor.pos));
+    }
+
+    /// Sets the indent of line `n`, just opened, from the language's indent
+    /// query. Without one the line is left alone, as in vim by default. A
+    /// cursor in the old indent moves to the end of the new one.
+    fn indentLine(ed: *Editor, n: usize) !void {
+        const b = &ed.buf;
+        try ed.updateSyntax();
+        var arena = std.heap.ArenaAllocator.init(ed.gpa);
+        defer arena.deinit();
+        const s = if (ed.syntax) |*s| s else return;
+        const level = try s.indentLevel(b, arena.allocator(), n) orelse return;
+        var indent: std.ArrayList(u8) = .empty;
+        for (0..level) |_| try indent.appendSlice(arena.allocator(), ed.indentUnit().unit);
+        const text = try b.line(n);
+        const old = std.mem.indexOfNone(u8, text, " \t") orelse text.len;
+        const start = b.lineStart(n);
+        const in_indent = ed.cursor.pos >= start and ed.cursor.pos <= start + old;
+        try b.delete(start, start + old);
+        try b.insert(start, indent.items);
+        if (in_indent) {
+            ed.cursor.pos = start + indent.items.len;
+            ed.auto_indent = ed.cursor.pos;
+        } else if (ed.cursor.pos > start) {
+            ed.cursor.pos = ed.cursor.pos + indent.items.len - old;
+        }
+    }
+
+    /// Removes the indent `indentLine` gave the cursor's line if nothing was
+    /// typed on it, like vim.
+    fn dropAutoIndent(ed: *Editor) !void {
+        const pos = ed.auto_indent orelse return;
+        ed.auto_indent = null;
+        const b = &ed.buf;
+        const n = b.lineOf(pos);
+        if (pos != ed.cursor.pos or pos != b.lineEnd(n)) return;
+        const start = b.lineStart(n);
+        if (std.mem.indexOfNone(u8, try b.line(n), " \t") != null) return;
+        try b.delete(start, pos);
+        ed.cursor.pos = start;
+    }
+
     fn insertText(ed: *Editor, text: []const u8) !void {
+        ed.auto_indent = null;
         try ed.buf.insert(ed.cursor.pos, text);
         ed.cursor.pos += text.len;
     }
 
     fn deleteBack(ed: *Editor, from: usize) !void {
+        ed.auto_indent = null;
         try ed.buf.delete(from, ed.cursor.pos);
         ed.cursor.pos = from;
         ed.insert_start = @min(ed.insert_start, from);
     }
 
+    /// <Del>: deletes the character under the cursor; at the end of a line
+    /// it joins the next one, like vim.
+    fn deleteForward(ed: *Editor) !void {
+        const b = &ed.buf;
+        const pos = ed.cursor.pos;
+        if (pos == b.len()) return;
+        const n = b.lineOf(pos);
+        const start = b.lineStart(n);
+        const end = if (pos == b.lineEnd(n)) pos + 1 else pos + grapheme.next(try b.line(n), pos - start);
+        ed.auto_indent = null;
+        try b.delete(pos, end);
+    }
+
     fn backspace(ed: *Editor) !void {
         const b = &ed.buf;
         if (ed.cursor.pos == 0) return;
+        // Between an empty pair, delete both.
+        if (ed.cursor.pos < b.len()) {
+            if (closing(b.table.byteAt(ed.cursor.pos - 1))) |close| {
+                if (b.table.byteAt(ed.cursor.pos) == close) try b.delete(ed.cursor.pos, ed.cursor.pos + 1);
+            }
+        }
         const n = b.lineOf(ed.cursor.pos);
         const start = b.lineStart(n);
         const from = if (ed.cursor.pos == start)
@@ -935,6 +1304,7 @@ fn feed(ed: *Editor, keys: []const u8) !void {
             .{ "<cr>", input.Code.enter },
             .{ "<bs>", input.Code.backspace },
             .{ "<tab>", input.Code.tab },
+            .{ "<del>", input.Code.delete },
         };
         const code: input.Code = blk: {
             inline for (specials) |s| {
@@ -1362,4 +1732,303 @@ test "search count" {
     try testing.expectEqual(@as(?search.Count, null), ed.searchCount());
     try feed(&ed, "N:noh<cr>");
     try testing.expectEqual(@as(?search.Count, null), ed.searchCount());
+}
+
+test "a file's language loads on a worker and highlighting starts when it arrives" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const a = 1;\n" });
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const path = try std.fs.path.join(testing.allocator, &.{ dir, "a.zig" });
+    defer testing.allocator.free(path);
+
+    var queue = try loop.Queue.init(io);
+    defer queue.deinit(testing.allocator);
+    var ed = try Editor.init(testing.allocator, io, path, &config.default, try testLangs(), &queue);
+    defer ed.deinit();
+    try testing.expect(ed.syntax == null);
+    // Typing before the language arrives is fine.
+    try feed(&ed, "x");
+
+    var fds = [_]std.os.linux.pollfd{.{ .fd = queue.fd, .events = std.os.linux.POLL.IN, .revents = 0 }};
+    _ = std.os.linux.poll(&fds, 1, -1);
+    var msgs: std.ArrayList(loop.Message) = .empty;
+    defer msgs.deinit(testing.allocator);
+    try queue.take(testing.allocator, &msgs);
+    for (msgs.items) |m| try ed.handleMessage(m);
+    try testing.expect(ed.syntax != null);
+    try testing.expectEqual(@as(?usize, null), ed.waiting_lang);
+}
+
+test "quitting while a language loads frees its result" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.rs", .data = "fn main() {}\n" });
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const path = try std.fs.path.join(testing.allocator, &.{ dir, "a.rs" });
+    defer testing.allocator.free(path);
+
+    var queue = try loop.Queue.init(io);
+    defer queue.deinit(testing.allocator);
+    var ed = try Editor.init(testing.allocator, io, path, &config.default, try testLangs(), &queue);
+    ed.deinit();
+}
+
+test "auto-pairs: brackets and quotes pair, closers step over, backspace deletes an empty pair" {
+    var ed = try initText("");
+    defer ed.deinit();
+    try feed(&ed, "if(x");
+    try expectText(&ed, "f(x)");
+    try feed(&ed, ")[{");
+    try expectText(&ed, "f(x)[{}]");
+    try testing.expectEqual(@as(usize, 6), ed.cursor.pos);
+    try feed(&ed, "}]");
+    try testing.expectEqual(@as(usize, 8), ed.cursor.pos);
+    try feed(&ed, " \"a\"");
+    try expectText(&ed, "f(x)[{}] \"a\"");
+    try feed(&ed, " (<bs><bs><esc>");
+    try expectText(&ed, "f(x)[{}] \"a\"");
+
+    // A quote after a word character is an apostrophe.
+    try feed(&ed, "odon't<esc>");
+    try expectText(&ed, "f(x)[{}] \"a\"\ndon't");
+
+    // Undo removes the pair with the rest of the insert, and `.` repeats it.
+    try feed(&ed, "ox(1)<esc>u");
+    try expectText(&ed, "f(x)[{}] \"a\"\ndon't");
+    try feed(&ed, ".");
+    try expectText(&ed, "f(x)[{}] \"a\"\ndon't\nx(1)");
+}
+
+test "auto-pairs: no pairing inside strings and comments" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const s = \"\"; // c\n" });
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const path = try std.fs.path.join(testing.allocator, &.{ dir, "a.zig" });
+    defer testing.allocator.free(path);
+    var ed = try Editor.init(testing.allocator, io, path, &config.default, try testLangs(), null);
+    defer ed.deinit();
+    try testing.expect(ed.syntax != null);
+
+    try feed(&ed, "f\"a(<esc>");
+    try expectText(&ed, "const s = \"(\"; // c");
+    try feed(&ed, "A [<esc>");
+    try expectText(&ed, "const s = \"(\"; // c [");
+    try feed(&ed, "0i(<esc>");
+    try expectText(&ed, "()const s = \"(\"; // c [");
+}
+
+/// An editor on a temporary file `name` holding `text`, with highlighting
+/// loaded from ./runtime on this thread.
+fn initFile(tmp: *testing.TmpDir, name: []const u8, text: []const u8) !Editor {
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = text });
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const path = try std.fs.path.join(testing.allocator, &.{ dir, name });
+    defer testing.allocator.free(path);
+    return Editor.init(testing.allocator, io, path, &config.default, try testLangs(), null);
+}
+
+test "= reindents from the indent query" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ed = try initFile(&tmp, "a.zig", "fn f() void {\nif (x) {\n    y();\n\n        }\n}\n");
+    defer ed.deinit();
+    try feed(&ed, "gg=G");
+    try expectText(&ed, "fn f() void {\n    if (x) {\n        y();\n\n    }\n}");
+    try testing.expectEqual(@as(usize, 0), ed.cursor.pos);
+
+    // `==` on one line and `.` on another.
+    try feed(&ed, "jj0d^jj0d^");
+    try expectText(&ed, "fn f() void {\n    if (x) {\ny();\n\n}\n}");
+    try feed(&ed, "kk==jj.");
+    try expectText(&ed, "fn f() void {\n    if (x) {\n        y();\n\n    }\n}");
+
+    // Visual `=`.
+    try feed(&ed, "gg0d^j0d^Vk=");
+    try expectText(&ed, "fn f() void {\n    if (x) {\n        y();\n\n    }\n}");
+}
+
+test "= without indent rules reports it and changes nothing" {
+    var ed = try initText("  a\nb");
+    defer ed.deinit();
+    try feed(&ed, "=j");
+    try expectText(&ed, "  a\nb");
+    try testing.expect(ed.message_is_error);
+}
+
+test "it and at select tag blocks" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ed = try initFile(&tmp, "a.html", "<div><p>hi</p> x</div>\n");
+    defer ed.deinit();
+    try feed(&ed, "fhdit");
+    try expectText(&ed, "<div><p></p> x</div>");
+    try feed(&ed, "u0fhdat");
+    try expectText(&ed, "<div> x</div>");
+    try feed(&ed, "u0fh2dit");
+    try expectText(&ed, "<div></div>");
+    try feed(&ed, "u0fhvaty");
+    try testing.expectEqualStrings("<p>hi</p>", ed.register.items);
+}
+
+test "auto-indent on o, O and Enter" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ed = try initFile(&tmp, "a.zig", "fn f() void {\n}\n");
+    defer ed.deinit();
+    try feed(&ed, "ox();<esc>");
+    try expectText(&ed, "fn f() void {\n    x();\n}");
+    try feed(&ed, "jOy();<esc>");
+    try expectText(&ed, "fn f() void {\n    x();\n    y();\n}");
+    try feed(&ed, ".");
+    try expectText(&ed, "fn f() void {\n    x();\n    y();\n    y();\n}");
+
+    // A line left blank loses its indent.
+    try feed(&ed, "o<esc>");
+    try expectText(&ed, "fn f() void {\n    x();\n    y();\n\n    y();\n}");
+    try feed(&ed, "ggA<cr><cr>z();<esc>");
+    try expectText(&ed, "fn f() void {\n\n    z();\n    x();\n    y();\n\n    y();\n}");
+}
+
+test "Enter between brackets puts the closing one on its own line" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ed = try initFile(&tmp, "a.zig", "fn f() void \n");
+    defer ed.deinit();
+    try feed(&ed, "A{<cr>x();<esc>");
+    try expectText(&ed, "fn f() void {\n    x();\n}");
+}
+
+test "surround: the vim-surround examples" {
+    var ed = try initText("\"Hello world!\"");
+    defer ed.deinit();
+    try feed(&ed, "fwds\"");
+    try expectText(&ed, "Hello world!");
+
+    ed.deinit();
+    ed = try initText("[123+456]/2");
+    try feed(&ed, "f4cs])");
+    try expectText(&ed, "(123+456)/2");
+    try feed(&ed, "cs)[");
+    try expectText(&ed, "[ 123+456 ]/2");
+    try feed(&ed, "ds[");
+    try expectText(&ed, "123+456/2");
+
+    ed.deinit();
+    ed = try initText("if x>3 {");
+    try feed(&ed, "fxysW(");
+    try expectText(&ed, "if ( x>3 ) {");
+
+    ed.deinit();
+    ed = try initText("Hello world!");
+    try feed(&ed, "fwysiw)");
+    try expectText(&ed, "Hello (world)!");
+    // `.` repeats on the word under the cursor.
+    try feed(&ed, "0.");
+    try expectText(&ed, "(Hello) (world)!");
+
+    ed.deinit();
+    ed = try initText("    Hello world!");
+    try feed(&ed, "yssB");
+    try expectText(&ed, "    {Hello world!}");
+
+    ed.deinit();
+    ed = try initText("my $str = whee!;");
+    try feed(&ed, "fwvllllS'");
+    try expectText(&ed, "my $str = 'whee!';");
+    try feed(&ed, "u");
+    try expectText(&ed, "my $str = whee!;");
+}
+
+test "surround: linewise S, tags, and characters that are not targets" {
+    var ed = try initText("a\nb");
+    defer ed.deinit();
+    try feed(&ed, "VjS}");
+    try expectText(&ed, "{\n\ta\n\tb\n}");
+    try feed(&ed, "ggds)");
+    try expectText(&ed, "{\n\ta\n\tb\n}");
+    try feed(&ed, "ysiwt");
+    try testing.expect(ed.pending.isEmpty());
+    try expectText(&ed, "{\n\ta\n\tb\n}");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var html = try initFile(&tmp, "a.html", "<div><p>Yo!</p></div>\n");
+    defer html.deinit();
+    try feed(&html, "fYdst");
+    try expectText(&html, "<div>Yo!</div>");
+    try feed(&html, "cst\"");
+    try expectText(&html, "\"Yo!\"");
+}
+
+test "Delete in insert mode deletes forward and joins lines" {
+    var ed = try initText("ae\u{301}b\ncd");
+    defer ed.deinit();
+    try feed(&ed, "a<del>");
+    try expectText(&ed, "ab\ncd");
+    try feed(&ed, "<del><del>x<esc>");
+    try expectText(&ed, "axcd");
+    try feed(&ed, "A<del><esc>");
+    try expectText(&ed, "axcd");
+    try feed(&ed, "0.");
+    try expectText(&ed, "axcd");
+    try feed(&ed, "0i<del><esc>");
+    try expectText(&ed, "xcd");
+    try feed(&ed, ".");
+    try expectText(&ed, "cd");
+}
+
+test "paste goes in as is, and . repeats it" {
+    var ed = try initText("x");
+    defer ed.deinit();
+    try feed(&ed, "i");
+    try ed.paste("f(\r\n\tb\r");
+    try feed(&ed, "<esc>");
+    try expectText(&ed, "f(\n\tb\nx");
+    try feed(&ed, "G0.");
+    try expectText(&ed, "f(\n\tb\nf(\n\tb\nx");
+
+    // Normal mode: at the cursor, one undo step.
+    try feed(&ed, "gg0");
+    try ed.paste("[]");
+    try expectText(&ed, "[]f(\n\tb\nf(\n\tb\nx");
+    try testing.expectEqual(@as(usize, 1), ed.cursor.pos);
+    try feed(&ed, "u");
+    try expectText(&ed, "f(\n\tb\nf(\n\tb\nx");
+
+    // Visual mode: over the selection.
+    try feed(&ed, "vl");
+    try ed.paste("g");
+    try expectText(&ed, "g\n\tb\nf(\n\tb\nx");
+    try testing.expectEqual(Mode.normal, ed.mode);
+}
+
+test "Ctrl+Shift+C copies to the clipboard, not the registers" {
+    var ed = try initText("one two\nthree");
+    defer ed.deinit();
+    const copy_key: input.Key = .{ .code = .{ .char = 'c' }, .mods = .{ .ctrl = true, .shift = true } };
+    try feed(&ed, "yiw");
+    try ed.handleKey(copy_key);
+    try testing.expectEqualStrings("one two\n", ed.clipboard.items);
+    ed.clipboard.clearRetainingCapacity();
+    try feed(&ed, "wve");
+    try ed.handleKey(copy_key);
+    try testing.expectEqualStrings("two", ed.clipboard.items);
+    try testing.expectEqual(Mode.normal, ed.mode);
+    try testing.expectEqualStrings("one", ed.register.items);
+}
+
+/// The languages in ./runtime.
+fn testLangs() !language.Languages {
+    var diag: language.Diagnostic = .{};
+    return language.Languages.init(testing.allocator, testing.io, &.{"runtime"}, null, &diag);
 }

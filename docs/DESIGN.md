@@ -6,14 +6,15 @@ Status: agreed design, v1. Change this doc first, then the code.
 
 **In v1:** vim motions and operators (curated, see MOTIONS.md); tree-sitter syntax highlighting and text objects; the Space+f fuzzy file picker with preview; LSP (completion, diagnostics, go-to-definition, hover); auto-pairing.
 
-**Not in v1:** multiple cursors; plugins or scripting; GUI; Windows or macOS; themes and the config system (decided later; v1 uses one built-in theme and hard-coded settings in `src/defaults.zig`); splits and tabs (to decide after M3).
+**Not in v1:** multiple cursors; plugins or scripting; GUI; Windows or macOS; splits and tabs (to decide after M3).
 
 ## Source layout
 
 ```
 src/
   main.zig            entry, arg parsing, runtime path resolution
-  defaults.zig        hard-coded settings and theme until the config system exists
+  defaults.zig        settings not in the config yet
+  config/             TOML reader, config.toml, Helix themes
   term/               raw mode, input decoding, kitty keyboard protocol, output
   render/             cell grid, frame diff, UI components (statusline, gutter, picker, popups)
   buffer/             piece table, line index, undo, file I/O, UTF-8 / grapheme helpers
@@ -24,6 +25,8 @@ src/
   loop.zig            the poll loop and worker message queue
 runtime/
   queries/<lang>/     copied from Helix (MPL-2.0), with LICENSE
+  languages.toml      Helix's entries for the curated languages (MPL-2.0)
+  themes/             Helix themes; catppuccin_mocha is the default
   grammars/           dev-only: locally built parser .so files (git-ignored)
 ```
 
@@ -44,7 +47,7 @@ runtime/
 - **Key parser.** One `Pending` struct `{count, register, operator, operator_count, partial_keys}`. Each key either moves this state forward, completes a `Command`, or cancels. Counts multiply (`2d3w` = delete 6 words).
 - **Motions** are plain functions: `fn(buf: *Buffer, cur: Cursor, args: Args) !?Range`. `Cursor = {pos, want}` carries the column `j`/`k` aim for; `Args = {count, has_count, op}` says whether a count was typed and whether an operator is pending (`w` stops at end of line under an operator). `Range = {start, end, kind: .charwise|.linewise, inclusive: bool}`; `.blockwise` arrives with visual-block. Motions take `*Buffer` because reading a line may copy it into the buffer's scratch space. A table maps keys to motion functions.
 - **Operators** work on a `Region`, the bytes a `Range` covers after vim's inclusive/exclusive rules: `operators.region(buf, range)`, then `fn(buf: *Buffer, region: Region) !usize`, which returns the new cursor. The editor copies the region into the register before `d` or `c` runs.
-- **Text objects** (`iw`, `a(`, `i"`, and so on) return a `Range` the same way motions do. Tree-sitter text objects (`af`/`if`, `ac`/`ic` and so on) go in M4 and use the same interface.
+- **Text objects** (`iw`, `a(`, `i"`, and so on) return a `Range` the same way motions do. `it`/`at` find tag blocks in the syntax tree and return the same `Range`. Only classic vim objects are built (see MOTIONS.md).
 - **Dot-repeat** replays the last change `Command` plus the text typed in insert mode, not raw keystrokes.
 - **Registers:** unnamed, `0`–`9`, `a`–`z` (uppercase appends), `_`, `+`/`*` for the system clipboard (OSC 52 when running over SSH, `wl-copy` locally). Only the unnamed register exists until the rest are approved in MOTIONS.md.
 - **Modes:** normal, insert, visual, visual-line, visual-block, operator-pending, command-line (`:`), and replace.
@@ -66,7 +69,7 @@ main thread: poll([stdin, signalfd(SIGWINCH,SIGTERM...), eventfd(worker wake)])
 workers → Queue(Message) + eventfd write
   - one thread per LSP server (blocking read on its stdout, parse, post message)
   - picker: file walk + scoring (cancelled and restarted on each query change)
-  - initial parse of files > 1 MB (show plain text until the tree arrives)
+  - initial parse of files > 128 KB (`defaults.background_parse_bytes`; show plain text until the tree arrives)
 ```
 
 The main thread sends work to a worker as a message, never as a shared pointer. Data that crosses threads is copied, or ownership is handed over with the message.
@@ -78,8 +81,8 @@ The main thread sends work to a worker as a message, never as a shared pointer. 
   1. `$SIF_RUNTIME`
   2. `~/.config/sif/runtime` (user-added grammars and queries)
   3. `<exe dir>/../share/sif/runtime` (the system install from `nix build` / NixOS)
-  4. `./runtime` when built in Debug (development)
-- **Curated grammars:** the Nix package installs only the languages on the list below, built from nixpkgs' `tree-sitter-grammars` so they always match the libtree-sitter version. To add a language, add it to the list in `flake.nix`.
+  `zig build` installs `runtime/` (grammars included) to `zig-out/share/sif/runtime`, so development builds find it the same way.
+- **Curated grammars:** the Nix package installs only the languages on the list below, built by nixpkgs at the revisions Helix pins (`helix.tree-sitter-grammars`), so they match both libtree-sitter and the Helix queries. The latest grammars rename nodes the queries use. To add a language, add it to the list in `flake.nix`.
   - Initial list (Ashton to edit): zig, rust, c, cpp, nix, bash, python, json, toml, yaml, markdown, lua, go, javascript, typescript, html, css, sql.
 - **Highlighting** keeps the full syntax tree for the whole file and runs the highlight query only on the visible byte range. A jump of any size (`G`, `gg`, `/`, go-to-definition) therefore re-runs one query on about one screen of text, so there's no added delay. Edits re-parse incrementally.
 - Injections (for example, code blocks inside Markdown) go in M4 only if they're cheap. Otherwise later.
@@ -87,9 +90,18 @@ The main thread sends work to a worker as a message, never as a shared pointer. 
 ## 6. Helix-derived features
 
 - **Space+f picker:** the file walk respects `.gitignore`, `.ignore` and hidden files. An fzf-style scorer runs on the worker and streams results in batches. The preview shows the file with highlighting (reusing the syntax module), limited to the visible preview window.
-- **LSP:** JSON-RPC over stdio, `std.json`. v1 does `initialize`, document sync (incremental), `completion`, `publishDiagnostics`, `definition` and `hover`. The server for each language is hard-coded in `defaults.zig` until the config system exists.
+- **LSP:** JSON-RPC over stdio, `std.json`. v1 does `initialize`, document sync (incremental), `completion`, `publishDiagnostics`, `definition` and `hover`. The server for each language comes from `language-servers` in languages.toml.
 - **Auto-pairs:** `() [] {} "" '' \`\``. Typing over a closing character moves past it instead of doubling it. Backspace deletes the pair when the cursor is between `()`. Tree-sitter decides when not to pair (inside strings and comments, and after a word character for quotes).
+- **Auto-indent:** `o`, `O` and Enter indent the new line from the language's `indents.scm`, one `indent.unit` from languages.toml per level; Enter between `{}`, `()` or `[]` puts the closing bracket on a line of its own. Without an indent query nothing is added, as in vim. Like vim, the added indent is removed if the line is left blank.
 - **Completion menu** (M6): popup driven by LSP completions, `<C-n>`/`<C-p>` to move (vim keys), `<C-y>` to accept.
+
+## 7. Config
+
+- **Where:** the config directory is the first that exists of `$XDG_CONFIG_HOME/sif` (or `~/.config/sif`) and `/etc/sif`. On NixOS, a module puts the config in `/etc/sif` and links `~/.config/sif` and `/root/.config/sif` to it.
+- **config.toml**, with Helix's key names: `theme` (default `catppuccin_mocha`), `[editor] line-number` (`relative` or `absolute`) and `cursorline`, `[editor.cursor-shape] normal`, `insert` and `select` (`block`, `bar`, `underline`, `hidden`). Unknown keys and bad values are reported in the message line, and the defaults stay.
+- **Themes** are Helix theme files (`inherits`, `[palette]`, scopes), looked up in `<config dir>/themes/`, then `runtime/themes/`. The UI uses the `ui.*` scopes. Line numbers, the statusline and the message line are bold; the file's text is styled by the theme alone. A block cursor is drawn into its cell with `ui.cursor.primary.<mode>`; a bar or underline cursor is the terminal's, colored with that scope's `bg` (OSC 12).
+- **languages.toml** in the config directory changes or adds languages: its keys replace those of the runtime entry with the same name. `indent` (`tab-width`, `unit`) drives `> < =` and auto-indent. Tabs are still drawn 4 columns wide everywhere.
+- **Clipboard:** Ctrl+Shift+C copies the visual selection, or the cursor's line, to the system clipboard (OSC 52); the registers are separate. Ctrl+Shift+V is the terminal's paste, taken as bracketed paste and inserted as is.
 
 ## Milestones
 
@@ -102,6 +114,8 @@ The main thread sends work to a worker as a message, never as a shared pointer. 
 | M4 | Tree-sitter: highlighting, ts text objects, auto-pairs, `nix build` installs grammars | Highlighting on all curated langs; jump latency unchanged |
 | M5 | Space+f picker with preview | Picker results < 50 ms on a 10k-file repo |
 | M6 | LSP: diagnostics, completion menu, goto-def, hover | Works with zls and rust-analyzer |
-| M7 | Config system + themes (design TBD with Ashton), including per-file-type indentation (tabs or spaces, width) for `> <`, which until then indent with one tab | — |
+| M7 | Config (§7): config.toml, Helix themes (catppuccin_mocha default), per-language indentation from languages.toml | Sif looks like Ashton's Helix setup; config errors show in the message line |
+
+The order after M4 is M7, then M5, then M6.
 
 Each milestone ends with the performance numbers from CLAUDE.md and at most three suggested Helix features.

@@ -7,6 +7,18 @@
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
+
+      # Curated grammars, at the revisions Helix pins so that its queries
+      # match them. Each becomes runtime/grammars/<language>.so, named for
+      # the grammar's tree_sitter_<language> symbol.
+      grammarNames = [
+        "zig" "rust" "c" "cpp" "nix" "bash" "python" "json" "toml" "yaml"
+        "markdown" "markdown-inline" "lua" "go" "javascript" "typescript"
+        "html" "css" "sql"
+      ];
+      grammars = pkgs.runCommand "sif-grammars" { } (pkgs.lib.concatMapStringsSep "\n" (n:
+        let g = pkgs.helix.tree-sitter-grammars."tree-sitter-${n}";
+        in "install -D ${g}/parser $out/${g.language}.so") grammarNames);
     in {
       packages.${system}.default = pkgs.stdenv.mkDerivation {
         pname = "sif";
@@ -15,9 +27,9 @@
         src = self;
         nativeBuildInputs = [ pkgs.zig_0_17.hook pkgs.pkg-config ];
         buildInputs = [ pkgs.tree-sitter ];
-        postInstall = ''
-          mkdir -p $out/share/sif
-          cp -r runtime $out/share/sif/runtime
+        # zig build installs runtime/, grammars included, next to bin/sf.
+        preBuild = ''
+          ln -s ${grammars} runtime/grammars
         '';
       };
 
@@ -30,6 +42,9 @@
           pkgs.hyperfine
         ];
         UCD = "${pkgs.unicode-character-database}/share/unicode";
+        shellHook = ''
+          ln -sfn ${grammars} runtime/grammars
+        '';
       };
     };
 }

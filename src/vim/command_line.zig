@@ -249,7 +249,7 @@ test "write and edit" {
     const b = try std.fs.path.join(testing.allocator, &.{ dir, "b.txt" });
     defer testing.allocator.free(b);
 
-    var ed = try Editor.init(testing.allocator, io, a);
+    var ed = try Editor.init(testing.allocator, io, a, &@import("../config/config.zig").default, .{}, null);
     defer ed.deinit();
     try ed.buf.insert(3, "!");
     const cmd = try std.fmt.allocPrint(testing.allocator, "e {s}", .{b});
