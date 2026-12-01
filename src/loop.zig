@@ -220,6 +220,11 @@ pub fn run(gpa: Allocator, term: *const tty.Tty, ed: *Editor, queue: *Queue) !vo
                     i += n;
                     pasting = true;
                 },
+                .wheel => |w| {
+                    i += w.len;
+                    try ed.wheel(w.down);
+                    dirty = true;
+                },
                 .key => |k| {
                     i += k.len;
                     try ed.handleKey(k.key);

@@ -1057,6 +1057,19 @@ pub const Editor = struct {
         try ed.resetWant();
     }
 
+    /// A mouse wheel step: scrolls the view, down until the last line is at
+    /// the top, and moves the cursor only as far as it takes to stay on screen.
+    pub fn wheel(ed: *Editor, down: bool) !void {
+        const b = &ed.buf;
+        const last = b.lineCount() - 1;
+        ed.top = if (down) @min(ed.top + defaults.wheel_lines, last) else ed.top -| defaults.wheel_lines;
+        const line = b.lineOf(ed.cursor.pos);
+        const target = std.math.clamp(line, ed.top, @min(ed.top + @max(ed.view_height, 1) - 1, last));
+        if (target == line) return;
+        ed.cursor.pos = b.lineStart(target) + grapheme.byteAtColumn(try b.line(target), ed.cursor.want, tab_width);
+        if (ed.mode != .insert and ed.mode != .replace) ed.cursor.pos = try motions.clampNormal(b, ed.cursor.pos);
+    }
+
     fn yank(ed: *Editor, reg: operators.Region) !void {
         const text = try ed.buf.table.slice(ed.gpa, reg.start, reg.end, &ed.buf.scratch);
         ed.register.clearRetainingCapacity();
@@ -1882,6 +1895,26 @@ test "visual repeat acts on the same amount of text" {
     defer e2.deinit();
     try feed(&e2, "vlld.");
     try expectText(&e2, "gh");
+}
+
+test "mouse wheel scrolls past the end" {
+    var ed = try initText("0\n1\n2\n3\n4\n5\n6\n7\nlast");
+    defer ed.deinit();
+    ed.view_height = 4;
+    try ed.wheel(true);
+    try testing.expectEqual(@as(usize, 3), ed.top);
+    try testing.expectEqual(@as(usize, 3), ed.buf.lineOf(ed.cursor.pos));
+    try ed.wheel(true);
+    try ed.wheel(true);
+    try ed.wheel(true);
+    try testing.expectEqual(@as(usize, 8), ed.top);
+    try testing.expectEqual(@as(usize, 8), ed.buf.lineOf(ed.cursor.pos));
+    // Back up, the cursor stays where it is until it would leave the screen.
+    try ed.wheel(false);
+    try testing.expectEqual(@as(usize, 5), ed.top);
+    try testing.expectEqual(@as(usize, 8), ed.buf.lineOf(ed.cursor.pos));
+    try ed.wheel(false);
+    try testing.expectEqual(@as(usize, 5), ed.buf.lineOf(ed.cursor.pos));
 }
 
 test "visual u U o gv" {

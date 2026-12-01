@@ -43,6 +43,8 @@ pub const Parsed = union(enum) {
     /// Bracketed paste begins (`ESC [ 200 ~`, `len` bytes); the text runs up
     /// to `paste_end`.
     paste_start: usize,
+    /// A mouse wheel step (SGR mouse report, `len` bytes).
+    wheel: struct { down: bool, len: usize },
 };
 
 /// Ends a bracketed paste.
@@ -60,6 +62,7 @@ pub fn parse(bytes: []const u8) Parsed {
                 .key => |k| key(k.key.code, withAlt(k.key.mods), k.len + 1),
                 .partial => .partial,
                 .skip => |n| .{ .skip = n + 1 },
+                .wheel => |w| .{ .skip = w.len + 1 },
                 // An Esc just before a paste is the Esc key.
                 .paste_start => key(.esc, .{}, 1),
             },
@@ -121,6 +124,14 @@ fn parseCsi(bytes: []const u8) Parsed {
     const final = bytes[i];
     const len = i + 1;
     if (final < 0x40 or final > 0x7e) return .{ .skip = len };
+    // SGR mouse report: ESC [ < button ; x ; y M. Buttons 64 and 65 are the
+    // wheel; modifiers add 4, 8 and 16. Clicks and the rest are ignored.
+    if (params.len > 0 and params[0] == '<') {
+        var it = std.mem.splitScalar(u8, params[1..], ';');
+        const button = (number(it.next() orelse "") orelse return .{ .skip = len }) & ~@as(u32, 4 | 8 | 16);
+        if (final == 'M' and (button == 64 or button == 65)) return .{ .wheel = .{ .down = button == 65, .len = len } };
+        return .{ .skip = len };
+    }
     // Private sequences (ESC [ ? ...) are terminal replies, not keys.
     if (params.len > 0 and params[0] >= 0x3c) return .{ .skip = len };
 
@@ -252,6 +263,14 @@ test "kitty csi u" {
     try expectKey("\x1b[97:65;2:1u", .{ .char = 'a' }, .{ .shift = true });
     try testing.expectEqual(Parsed{ .skip = 8 }, parse("\x1b[57399u"));
     try testing.expectEqual(Parsed{ .skip = 8 }, parse("\x1b[55296u"));
+}
+
+test "mouse wheel" {
+    try testing.expectEqual(Parsed{ .wheel = .{ .down = true, .len = 11 } }, parse("\x1b[<65;10;5M"));
+    try testing.expectEqual(Parsed{ .wheel = .{ .down = false, .len = 11 } }, parse("\x1b[<80;10;5M"));
+    try testing.expectEqual(Parsed{ .skip = 10 }, parse("\x1b[<0;10;5M"));
+    try testing.expectEqual(Parsed{ .skip = 10 }, parse("\x1b[<0;10;5m"));
+    try testing.expectEqual(Parsed.partial, parse("\x1b[<65;10"));
 }
 
 test "terminal replies are skipped" {

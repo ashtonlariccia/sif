@@ -6,3 +6,5 @@ pub const esc_timeout_ms = 25;
 pub const background_parse_bytes = 128 * 1024;
 /// How wide a tab is drawn.
 pub const tab_width = 4;
+/// Lines one mouse wheel step scrolls.
+pub const wheel_lines = 3;
