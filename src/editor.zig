@@ -21,6 +21,7 @@ const config = @import("config/config.zig");
 const syntax = @import("syntax/syntax.zig");
 const Syntax = syntax.Syntax;
 const loop = @import("loop.zig");
+const Picker = @import("picker/picker.zig").Picker;
 
 /// What `run` and `repeat`, which call each other, can fail with: typing
 /// updates the syntax tree for auto-pairs.
@@ -141,6 +142,11 @@ pub const Editor = struct {
     /// Text for the system clipboard, sent by the loop (OSC 52).
     clipboard: std.ArrayList(u8) = .empty,
 
+    /// The open file picker.
+    picker: ?Picker = null,
+    /// The last picker's session, so results meant for a closed one are dropped.
+    picker_session: u64 = 0,
+
     /// Takes ownership of `langs`; `cfg` must outlive the editor.
     pub fn init(gpa: Allocator, io: Io, path: ?[]const u8, cfg: *const config.Config, langs: language.Languages, queue: ?*loop.Queue) !Editor {
         var ls = langs;
@@ -159,6 +165,7 @@ pub const Editor = struct {
     }
 
     pub fn deinit(ed: *Editor) void {
+        if (ed.picker) |*p| p.close();
         if (ed.syntax) |*s| s.deinit();
         ed.langs.deinit(ed.gpa);
         // Every worker has been joined; free what they posted that was not taken.
@@ -167,6 +174,7 @@ pub const Editor = struct {
                 .parsed => |p| syntax.deleteTree(p.tree),
                 // A failed load left nothing to free.
                 .loaded => |l| if (l.result catch null) |lang| language.Languages.discard(ed.gpa, lang),
+                .picked => |r| r.destroy(ed.gpa),
             };
             q.items.clearRetainingCapacity();
         }
@@ -184,6 +192,7 @@ pub const Editor = struct {
     }
 
     pub fn handleKey(ed: *Editor, key: input.Key) !void {
+        if (ed.picker != null) return ed.pickerKey(key);
         // Ctrl+Shift+C copies to the system clipboard, apart from the registers.
         const m = key.mods;
         if (key.code == .char and key.code.char == 'c' and m.ctrl and m.shift and !m.alt and !m.super and ed.mode != .command and ed.mode != .search) return ed.copy();
@@ -227,9 +236,54 @@ pub const Editor = struct {
         }
     }
 
+    /// A key while the file picker is open.
+    fn pickerKey(ed: *Editor, key: input.Key) !void {
+        const p = &ed.picker.?;
+        const m = key.mods;
+        switch (key.code) {
+            .esc => {
+                p.close();
+                ed.picker = null;
+            },
+            .enter => {
+                // The path points into results that closing frees.
+                const path = try ed.gpa.dupe(u8, p.selection() orelse return);
+                defer ed.gpa.free(path);
+                p.close();
+                ed.picker = null;
+                if (ed.buf.isModified()) return command_line.notSaved(ed);
+                ed.open(path) catch |err| return ed.setMessage(true, "\"{s}\" {s}", .{ path, @errorName(err) });
+                try ed.setMessage(false, "\"{s}\" {d}L", .{ path, ed.buf.lineCount() });
+            },
+            .up => p.move(-1),
+            .down => p.move(1),
+            .backspace => {
+                const q = &p.query;
+                if (q.items.len == 0) return;
+                var i = q.items.len - 1;
+                while (i > 0 and q.items[i] & 0xc0 == 0x80) i -= 1;
+                q.shrinkRetainingCapacity(i);
+                try p.queryChanged();
+            },
+            .char => |c| {
+                if (m.alt or m.super) return;
+                if (m.ctrl) {
+                    if (c == 'n') p.move(1);
+                    if (c == 'p') p.move(-1);
+                    return;
+                }
+                var utf8: [4]u8 = undefined;
+                try p.query.appendSlice(ed.gpa, utf8[0 .. std.unicode.utf8Encode(c, &utf8) catch unreachable]);
+                try p.queryChanged();
+            },
+            else => {},
+        }
+    }
+
     /// A bracketed paste (the terminal's Ctrl+Shift+V), inserted as is:
     /// at the cursor in insert, replace and normal mode, over the selection
-    /// in visual mode, and its first line into a `:` or `/` prompt.
+    /// in visual mode, and its first line into a `:` or `/` prompt or the
+    /// picker's query.
     pub fn paste(ed: *Editor, raw: []const u8) !void {
         const b = &ed.buf;
         // Terminals send line breaks as \r.
@@ -243,6 +297,10 @@ pub const Editor = struct {
             } else try text.append(ed.gpa, raw[i]);
         }
         if (text.items.len == 0) return;
+        if (ed.picker) |*p| {
+            try p.query.appendSlice(ed.gpa, text.items[0 .. std.mem.indexOfScalar(u8, text.items, '\n') orelse text.items.len]);
+            return p.queryChanged();
+        }
         switch (ed.mode) {
             .insert, .replace => {
                 if (!ed.replaying) {
@@ -347,6 +405,10 @@ pub const Editor = struct {
                     // An injected language: draw it.
                     s.styles_range = null;
                 }
+            },
+            .picked => |r| {
+                if (ed.picker) |*p| if (p.session == r.session) return p.receive(r);
+                r.destroy(ed.gpa);
             },
         }
     }
@@ -532,6 +594,13 @@ pub const Editor = struct {
                 try ed.resetWant();
             },
             .scroll => |s| try ed.scroll(s.kind, s.count),
+            .picker => {
+                ed.picker_session += 1;
+                ed.picker = Picker.open(ed.gpa, ed.io, ed.queue.?, ed.picker_session, ".") catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return ed.setMessage(true, "{s}", .{@errorName(err)}),
+                };
+            },
             .set_mark => |name| ed.buf.marks.named[name - 'a'] = ed.cursor.pos,
             .jump => |j| {
                 const pos = if (j.newer)

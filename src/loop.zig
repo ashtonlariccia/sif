@@ -12,6 +12,7 @@ const defaults = @import("defaults.zig");
 
 const c = @import("c");
 const Language = @import("syntax/language.zig").Language;
+const Results = @import("picker/picker.zig").Results;
 
 const sync_begin = "\x1b[?2026h\x1b[?25l";
 const sync_end = "\x1b[?2026l";
@@ -22,6 +23,8 @@ pub const Message = union(enum) {
     parsed: struct { id: u64, tree: ?*c.TSTree },
     /// A language finished loading: null if its grammar is not installed.
     loaded: struct { index: usize, result: anyerror!?*Language },
+    /// File picker matches; the receiver frees them.
+    picked: *Results,
 };
 
 /// Workers post messages here and wake the poll loop through `fd`.
@@ -63,6 +66,19 @@ pub const Queue = struct {
             defer q.mutex.unlock(q.io);
             q.items.appendAssumeCapacity(msg);
             q.reserved -= 1;
+        }
+        const one: u64 = 1;
+        _ = linux.write(q.fd, std.mem.asBytes(&one), 8);
+    }
+
+    /// Called by a worker that posts without reserving, any number of times.
+    pub fn push(q: *Queue, gpa: Allocator, msg: Message) !void {
+        {
+            q.mutex.lockUncancelable(q.io);
+            defer q.mutex.unlock(q.io);
+            // Keeps the room that reserved jobs count on.
+            try q.items.ensureUnusedCapacity(gpa, q.reserved + 1);
+            q.items.appendAssumeCapacity(msg);
         }
         const one: u64 = 1;
         _ = linux.write(q.fd, std.mem.asBytes(&one), 8);

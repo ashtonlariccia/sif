@@ -78,6 +78,8 @@ pub const Command = union(enum) {
     surround: struct { target: u8, with: ?u8, count: u32 },
     /// vim-surround's `ys{motion}{ch}` and `yss{ch}`.
     surround_add: struct { target: Target, args: motions.Args, ch: u8 },
+    /// `<Space>f`.
+    picker,
 };
 
 const CharArg = enum { f, F, t, T, r, m, backtick, quote, surround_target, surround_with, surround_add, surround_visual };
@@ -131,7 +133,7 @@ pub const Pending = struct {
         }
         if (p.prefix) |first| return p.second(first, c, visual);
 
-        if (c == 'g' or (c == 'z' and p.op == null and !visual) or ((c == 'i' or c == 'a') and (p.op != null or visual))) {
+        if (c == 'g' or ((c == 'z' or c == ' ') and p.op == null and !visual) or ((c == 'i' or c == 'a') and (p.op != null or visual))) {
             p.prefix = c;
             return null;
         }
@@ -328,6 +330,10 @@ pub const Pending = struct {
                 const count = p.count;
                 p.* = .{};
                 return .{ .scroll = .{ .kind = kind, .count = count } };
+            },
+            ' ' => {
+                p.* = .{};
+                return if (c == 'f') .picker else null;
             },
             else => {
                 const kind = textobjects.fromKey(c) orelse return p.cancel();
@@ -554,6 +560,9 @@ test "character arguments, objects and prefixes" {
     try testing.expectEqual(Scroll.center, feedAll(&p, "zz").?.scroll.kind);
     try testing.expectEqual(Insert.gi, feedAll(&p, "gi").?.insert);
     try testing.expect(!feedAll(&p, "gJ").?.join.spaces);
+    try testing.expectEqual(Command.picker, feedAll(&p, " f").?);
+    try testing.expectEqual(@as(?Command, null), feedAll(&p, " x"));
+    try testing.expect(p.isEmpty());
 }
 
 test "control keys" {

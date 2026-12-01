@@ -61,6 +61,12 @@ pub const Ui = struct {
     statusline_select: Style = .{},
     /// Control characters and other stand-ins (`ui.virtual`).
     virtual: Style = .{ .attrs = .{ .dim = true } },
+    /// The picker: its border (`ui.window`), selected row (`ui.text.focus`),
+    /// counts (`ui.text.inactive`) and matched characters (`special`).
+    window: Style = .{},
+    text_focus: Style = .{ .attrs = .{ .reverse = true } },
+    text_inactive: Style = .{ .attrs = .{ .dim = true } },
+    special: Style = .{ .attrs = .{ .bold = true } },
     err: Style = .{},
 
     fn from(t: *const Theme) Ui {
@@ -82,6 +88,10 @@ pub const Ui = struct {
             .statusline_insert = t.resolve("ui.statusline.insert", d.statusline_insert),
             .statusline_select = t.resolve("ui.statusline.select", d.statusline_select),
             .virtual = t.resolve("ui.virtual", d.virtual),
+            .window = t.resolve("ui.window", d.window),
+            .text_focus = t.resolve("ui.text.focus", d.text_focus),
+            .text_inactive = t.resolve("ui.text.inactive", d.text_inactive),
+            .special = t.resolve("special", d.special),
             .err = t.resolve("error", d.err),
         };
     }

@@ -15,6 +15,7 @@ const tab_width = @import("../defaults.zig").tab_width;
 const theme = @import("../config/theme.zig");
 const patch = theme.patch;
 const Shape = @import("../config/config.zig").Shape;
+const picker = @import("picker.zig");
 
 /// Where the terminal cursor goes. A block cursor is drawn into its cell
 /// instead, and the terminal cursor hidden.
@@ -117,6 +118,7 @@ pub fn draw(ed: *Editor, g: *Grid, arena: std.mem.Allocator) !Cursor {
     }
     const msg_style = if (ed.message_is_error) patch(patch(base, ui.err), bold) else line_style;
     _ = try g.print(0, bottom, g.width, ed.message.items, msg_style);
+    if (ed.picker) |*p| return picker.draw(ed, p, g, arena);
 
     const cfg = ed.config.cursor_shape;
     const shape: Shape, const cursor_style = switch (ed.mode) {
@@ -141,7 +143,7 @@ const Span = struct { start: usize, end: usize };
 /// What styles text besides its syntax: search matches of `pattern`, the
 /// visual selection `sel` or the columns `cols` of a visual block, and the
 /// bracket at `bracket` matching the one under the cursor.
-const LineStyles = struct {
+pub const LineStyles = struct {
     theme: *const theme.Theme,
     pattern: ?search.Pattern,
     sel: ?Span,
@@ -153,7 +155,7 @@ const LineStyles = struct {
 /// Draws one line of text, which starts at byte `line_start`, over
 /// `line_base`. `styles` holds the syntax highlight of each byte (see
 /// `Syntax.highlight`), or is empty.
-fn drawLine(g: *Grid, text: []const u8, x0: u16, y: u16, left: usize, width: usize, line_base: Style, line_start: usize, ctx: *const LineStyles, styles: []const u16) !void {
+pub fn drawLine(g: *Grid, text: []const u8, x0: u16, y: u16, left: usize, width: usize, line_base: Style, line_start: usize, ctx: *const LineStyles, styles: []const u16) !void {
     const ui = &ctx.theme.ui;
     const right = left + width;
     g.fill(x0, x0 + @as(u16, @intCast(width)), y, line_base);

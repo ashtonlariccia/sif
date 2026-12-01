@@ -196,7 +196,7 @@ fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-fn notSaved(ed: *Editor) !void {
+pub fn notSaved(ed: *Editor) !void {
     try ed.setMessage(true, "E37: No write since last change (add ! to override)", .{});
 }
 

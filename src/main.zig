@@ -94,4 +94,10 @@ test {
     _ = @import("editor.zig");
     _ = @import("syntax/language.zig");
     _ = @import("syntax/syntax.zig");
+    _ = @import("picker/ignore.zig");
+    _ = @import("picker/fuzzy.zig");
+    _ = @import("picker/walk.zig");
+    _ = @import("picker/picker.zig");
+    _ = @import("picker/preview.zig");
+    _ = @import("render/picker.zig");
 }
