@@ -2,7 +2,8 @@
 //! statusline, and the command/message line, styled by the theme.
 
 const std = @import("std");
-const Editor = @import("../editor.zig").Editor;
+const editor = @import("../editor.zig");
+const Editor = editor.Editor;
 const grid_mod = @import("grid.zig");
 const Grid = grid_mod.Grid;
 const Style = grid_mod.Style;
@@ -42,7 +43,8 @@ pub fn draw(ed: *Editor, g: *Grid, arena: std.mem.Allocator) !Cursor {
     for (0..g.height) |y| g.fill(0, g.width, @intCast(y), .{ .bg = base.bg });
 
     const visual = ed.mode == .visual or (ed.prompt != null and ed.prompt.?.visual);
-    const sel: ?Span = if (visual) blk: {
+    const block: ?editor.Block = if (visual and ed.visual_kind == .block) try ed.block() else null;
+    const sel: ?Span = if (visual and block == null) blk: {
         const r = try ed.selection();
         break :blk .{ .start = r.start, .end = r.end };
     } else null;
@@ -83,10 +85,11 @@ pub fn draw(ed: *Editor, g: *Grid, arena: std.mem.Allocator) !Cursor {
     else
         &.{};
 
-    const ctx: LineStyles = .{ .theme = &ed.config.theme, .pattern = ed.highlightPattern(), .sel = sel, .bracket = bracket };
+    var ctx: LineStyles = .{ .theme = &ed.config.theme, .pattern = ed.highlightPattern(), .sel = sel, .bracket = bracket };
     for (0..text_h) |row| {
         const n = ed.top + row;
         if (n >= count) break;
+        ctx.cols = if (block) |k| (if (n >= k.first and n <= k.last) .{ k.left, k.right } else null) else null;
         const y: u16 = @intCast(row);
         const num = if (ed.config.line_number == .absolute or n == cur_line)
             n + 1
@@ -136,12 +139,14 @@ pub fn draw(ed: *Editor, g: *Grid, arena: std.mem.Allocator) !Cursor {
 const Span = struct { start: usize, end: usize };
 
 /// What styles text besides its syntax: search matches of `pattern`, the
-/// visual selection `sel`, and the bracket at `bracket` matching the one
-/// under the cursor.
+/// visual selection `sel` or the columns `cols` of a visual block, and the
+/// bracket at `bracket` matching the one under the cursor.
 const LineStyles = struct {
     theme: *const theme.Theme,
     pattern: ?search.Pattern,
     sel: ?Span,
+    /// Display columns, end exclusive.
+    cols: ?[2]usize = null,
     bracket: ?usize,
 };
 
@@ -168,7 +173,9 @@ fn drawLine(g: *Grid, text: []const u8, x0: u16, y: u16, left: usize, width: usi
             match = search.nextInLine(text, m + pat.?.text.len, pat.?);
         }
         const in_match = if (match) |m| at >= m else false;
-        const in_sel = if (ctx.sel) |s| line_start + at >= s.start and line_start + at < s.end else false;
+        const in_sel = if (ctx.sel) |s|
+            line_start + at >= s.start and line_start + at < s.end
+        else if (ctx.cols) |c| col >= c[0] and col < c[1] else false;
         var style = line_base;
         if (styles.len > 0 and styles[at] != 0) style = patch(style, ctx.theme.highlightStyle(styles[at]));
         if (in_match) style = patch(style, ui.search);

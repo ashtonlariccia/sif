@@ -42,7 +42,11 @@ pub const VisualAction = union(enum) {
     replace: u21,
     /// `S{ch}` (vim-surround).
     surround: u8,
+    /// Visual-block `I` (false) and `A` (true).
+    block_insert: bool,
 };
+
+pub const VisualKind = enum { char, line, block };
 
 pub const Command = union(enum) {
     /// Moves the cursor, or applies `op` when it is set.
@@ -64,8 +68,12 @@ pub const Command = union(enum) {
     scroll: struct { kind: Scroll, count: ?u32 },
     set_mark: u8,
     jump: struct { newer: bool, count: u32 },
-    /// `v` (false) or `V` (true).
-    visual_mode: bool,
+    /// `v V <C-v>`.
+    visual_mode: VisualKind,
+    /// Visual `o`.
+    swap_ends,
+    /// `gv`.
+    reselect,
     /// vim-surround's `ds{target}` (`with` null) and `cs{target}{with}`.
     surround: struct { target: u8, with: ?u8, count: u32 },
     /// vim-surround's `ys{motion}{ch}` and `yss{ch}`.
@@ -220,6 +228,7 @@ pub const Pending = struct {
             'b' => .{ .scroll = .{ .kind = .page_up, .count = count } },
             'o' => if (visual) null else .{ .jump = .{ .newer = false, .count = count orelse 1 } },
             'i' => if (visual) null else .{ .jump = .{ .newer = true, .count = count orelse 1 } },
+            'v' => .{ .visual_mode = .block },
             else => null,
         };
     }
@@ -302,6 +311,10 @@ pub const Pending = struct {
                     p.* = .{};
                     return .{ .insert = .gi };
                 }
+                if (c == 'v' and p.op == null and !visual) {
+                    p.* = .{};
+                    return .reselect;
+                }
                 const e = motions.find(&.{ 'g', c }) orelse return p.cancel();
                 return p.finish(.{ .motion = e });
             },
@@ -337,9 +350,14 @@ pub const Pending = struct {
             '<' => return p.visualOp(.outdent, false),
             '=' => return p.visualOp(.reindent, false),
             '~' => return p.visualOp(.toggle_case, false),
+            'u' => return p.visualOp(.lower, false),
+            'U' => return p.visualOp(.upper, false),
+            'I' => .{ .visual = .{ .action = .{ .block_insert = false }, .count = count } },
+            'A' => .{ .visual = .{ .action = .{ .block_insert = true }, .count = count } },
+            'o' => .swap_ends,
             'J' => .{ .visual = .{ .action = .{ .join = true }, .count = count } },
-            'v' => .{ .visual_mode = false },
-            'V' => .{ .visual_mode = true },
+            'v' => .{ .visual_mode = .char },
+            'V' => .{ .visual_mode = .line },
             ':' => .command_line,
             else => return null,
         };
@@ -371,8 +389,8 @@ pub const Pending = struct {
             'R' => .replace_mode,
             '~' => .{ .toggle_char = count },
             'J' => .{ .join = .{ .spaces = true, .count = count } },
-            'v' => .{ .visual_mode = false },
-            'V' => .{ .visual_mode = true },
+            'v' => .{ .visual_mode = .char },
+            'V' => .{ .visual_mode = .line },
             // Shorthands for an operator and a motion.
             'x' => p.opCmd(.delete, .{ .motion = motions.find("l").? }),
             'X' => p.opCmd(.delete, .{ .motion = motions.find("h").? }),
@@ -555,6 +573,10 @@ test "visual keys" {
     try testing.expectEqual(@as(u21, 'z'), feedVisual(&p, "rz").?.visual.action.replace);
     try testing.expectEqual(textobjects.Kind.word, feedVisual(&p, "aw").?.target.target.object.kind);
     try testing.expectEqual(@as(?Op, null), feedVisual(&p, "w").?.target.op);
-    try testing.expect(feedVisual(&p, "V").?.visual_mode);
-    try testing.expectEqual(@as(?Command, null), feedVisual(&p, "u"));
+    try testing.expectEqual(VisualKind.line, feedVisual(&p, "V").?.visual_mode);
+    try testing.expectEqual(VisualKind.block, p.feed(.{ .code = .{ .char = 'v' }, .mods = .{ .ctrl = true } }, true).?.visual_mode);
+    try testing.expectEqual(Op.lower, feedVisual(&p, "u").?.visual.action.op.op);
+    try testing.expect(feedVisual(&p, "A").?.visual.action.block_insert);
+    try testing.expect(feedVisual(&p, "o").? == .swap_ends);
+    try testing.expect(feedAll(&p, "gv").? == .reselect);
 }

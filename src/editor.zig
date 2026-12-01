@@ -40,11 +40,22 @@ const Prompt = struct {
 /// The size of the last visual selection an operator used, so `.` can act
 /// on the same amount of text from the cursor.
 const VisualSize = struct {
-    linewise: bool,
+    kind: pending.VisualKind,
     lines: usize,
     /// Bytes on the last line; for a one-line selection, from its start.
+    /// For a block, its width in columns, `maxInt` after `$`.
     last_cols: usize,
 };
+
+/// A visual block: lines `first..last` and display columns `left..right`,
+/// `right` exclusive and `maxInt` after `$`.
+pub const Block = struct { first: usize, last: usize, left: usize, right: usize };
+
+/// An insert started by visual-block `I A c`: on leaving it, the text typed
+/// on line `first` is inserted at column `col` of the lines after it up to
+/// `last`. Lines shorter than `col` are padded with spaces when `pad` is
+/// set and skipped otherwise.
+const BlockInsert = struct { first: usize, last: usize, col: usize, pad: bool };
 
 pub const Editor = struct {
     gpa: Allocator,
@@ -101,8 +112,11 @@ pub const Editor = struct {
 
     /// Where visual mode started; the cursor is the other end.
     visual_anchor: usize = 0,
-    visual_linewise: bool = false,
-    visual_size: VisualSize = .{ .linewise = false, .lines = 1, .last_cols = 1 },
+    visual_kind: pending.VisualKind = .char,
+    visual_size: VisualSize = .{ .kind = .char, .lines = 1, .last_cols = 1 },
+    /// The last visual selection, for `gv`. Edits since do not move it.
+    last_visual: ?struct { anchor: usize, cursor: motions.Cursor, kind: pending.VisualKind } = null,
+    block_insert: ?BlockInsert = null,
 
     /// Where the current insert or replace session started, for <C-w> and <C-u>.
     insert_start: usize = 0,
@@ -178,7 +192,7 @@ pub const Editor = struct {
             .visual => {
                 if (key.code == .esc) {
                     ed.pending = .{};
-                    ed.mode = .normal;
+                    ed.leaveVisual();
                 } else if (ed.pending.feed(key, true)) |cmd| try ed.runVisual(cmd);
             },
             .insert => try ed.insertKey(key),
@@ -193,11 +207,19 @@ pub const Editor = struct {
         const b = &ed.buf;
         ed.clipboard.clearRetainingCapacity();
         if (ed.mode == .visual) {
-            const reg = try ed.selection();
-            try ed.clipboard.appendSlice(ed.gpa, try b.table.slice(ed.gpa, reg.start, reg.end, &b.scratch));
-            if (reg.linewise) try ed.clipboard.append(ed.gpa, '\n');
-            ed.mode = .normal;
-            ed.cursor.pos = try motions.clampNormal(b, reg.start);
+            var start: usize = undefined;
+            if (ed.visual_kind == .block) {
+                const blk = try ed.block();
+                try ed.blockText(blk, &ed.clipboard);
+                start = (try blockSpan(b, blk.first, blk)).start;
+            } else {
+                const reg = try ed.selection();
+                try ed.clipboard.appendSlice(ed.gpa, try b.table.slice(ed.gpa, reg.start, reg.end, &b.scratch));
+                if (reg.linewise) try ed.clipboard.append(ed.gpa, '\n');
+                start = reg.start;
+            }
+            ed.leaveVisual();
+            ed.cursor.pos = try motions.clampNormal(b, start);
             try ed.resetWant();
         } else {
             try ed.clipboard.appendSlice(ed.gpa, try b.line(b.lineOf(ed.cursor.pos)));
@@ -233,10 +255,14 @@ pub const Editor = struct {
                 var at = ed.cursor.pos;
                 b.startStep(ed.cursor.pos);
                 if (ed.mode == .visual) {
-                    const reg = try ed.selection();
-                    try b.delete(reg.start, reg.end);
-                    at = reg.start;
-                    ed.mode = .normal;
+                    if (ed.visual_kind == .block) {
+                        at = try ed.deleteBlock(try ed.block());
+                    } else {
+                        const reg = try ed.selection();
+                        try b.delete(reg.start, reg.end);
+                        at = reg.start;
+                    }
+                    ed.leaveVisual();
                 }
                 try b.insert(at, text.items);
                 ed.cursor.pos = try motions.clampNormal(b, at + text.items.len - 1);
@@ -358,12 +384,12 @@ pub const Editor = struct {
         ed.matches_id = null;
     }
 
-    /// The bytes visual mode has selected.
+    /// The bytes visual mode has selected; a block's whole lines.
     pub fn selection(ed: *Editor) !operators.Region {
         const b = &ed.buf;
         const lo = @min(ed.visual_anchor, ed.cursor.pos);
         const hi = @max(ed.visual_anchor, ed.cursor.pos);
-        if (ed.visual_linewise) {
+        if (ed.visual_kind != .char) {
             return .{ .start = b.lineStart(b.lineOf(lo)), .end = b.lineEnd(b.lineOf(hi)), .linewise = true };
         }
         const n = b.lineOf(hi);
@@ -377,6 +403,74 @@ pub const Editor = struct {
             end = b.lineEnd(n);
         }
         return .{ .start = lo, .end = end, .linewise = false };
+    }
+
+    /// The visual block between the anchor and the cursor.
+    pub fn block(ed: *Editor) !Block {
+        const b = &ed.buf;
+        const a = try cellAt(b, ed.visual_anchor);
+        const c = try cellAt(b, ed.cursor.pos);
+        const a_line = b.lineOf(ed.visual_anchor);
+        const c_line = b.lineOf(ed.cursor.pos);
+        return .{
+            .first = @min(a_line, c_line),
+            .last = @max(a_line, c_line),
+            .left = @min(a[0], c[0]),
+            .right = if (ed.cursor.want == std.math.maxInt(usize)) std.math.maxInt(usize) else @max(a[0] + a[1], c[0] + c[1]),
+        };
+    }
+
+    /// The display column and width of the cell at `pos`; 1 wide at a line end.
+    fn cellAt(b: *Buffer, pos: usize) ![2]usize {
+        const n = b.lineOf(pos);
+        const text = try b.line(n);
+        const i = pos - b.lineStart(n);
+        const col = grapheme.columnOf(text, i, tab_width);
+        if (i == text.len) return .{ col, 1 };
+        return .{ col, grapheme.width(text[i..][0..grapheme.next(text, i)], col, tab_width) };
+    }
+
+    /// The bytes of line `n` inside `blk`: the clusters that start in its columns.
+    fn blockSpan(b: *Buffer, n: usize, blk: Block) !operators.Region {
+        const text = try b.line(n);
+        const start = b.lineStart(n);
+        const end = if (blk.right == std.math.maxInt(usize)) text.len else byteFromColumn(text, blk.right);
+        return .{ .start = start + @min(byteFromColumn(text, blk.left), end), .end = start + end, .linewise = false };
+    }
+
+    /// The first cluster that starts at or after column `col`.
+    fn byteFromColumn(text: []const u8, col: usize) usize {
+        const i = grapheme.byteAtColumn(text, col, tab_width);
+        if (i < text.len and grapheme.columnOf(text, i, tab_width) < col) return i + grapheme.next(text, i);
+        return i;
+    }
+
+    /// Appends each line of `blk`, joined by line breaks.
+    fn blockText(ed: *Editor, blk: Block, out: *std.ArrayList(u8)) !void {
+        const b = &ed.buf;
+        for (blk.first..blk.last + 1) |n| {
+            if (n > blk.first) try out.append(ed.gpa, '\n');
+            const r = try blockSpan(b, n, blk);
+            try out.appendSlice(ed.gpa, try b.table.slice(ed.gpa, r.start, r.end, &b.scratch));
+        }
+    }
+
+    /// Deletes `blk`. Returns where its first line's part was.
+    fn deleteBlock(ed: *Editor, blk: Block) !usize {
+        const b = &ed.buf;
+        var n = blk.last + 1;
+        while (n > blk.first) {
+            n -= 1;
+            const r = try blockSpan(b, n, blk);
+            try b.delete(r.start, r.end);
+        }
+        return (try blockSpan(b, blk.first, blk)).start;
+    }
+
+    /// Ends visual mode, keeping the selection for `gv`.
+    fn leaveVisual(ed: *Editor) void {
+        ed.last_visual = .{ .anchor = ed.visual_anchor, .cursor = ed.cursor, .kind = ed.visual_kind };
+        ed.mode = .normal;
     }
 
     fn run(ed: *Editor, cmd: pending.Command) Error!void {
@@ -447,9 +541,20 @@ pub const Editor = struct {
                 ed.cursor.pos = try motions.clampNormal(&ed.buf, @min(pos orelse return, ed.buf.len()));
                 try ed.resetWant();
             },
-            .visual_mode => |linewise| {
+            .visual_mode => |kind| {
                 ed.visual_anchor = ed.cursor.pos;
-                ed.visual_linewise = linewise;
+                ed.visual_kind = kind;
+                ed.message.clearRetainingCapacity();
+                ed.mode = .visual;
+            },
+            .reselect => {
+                const v = ed.last_visual orelse return;
+                const b = &ed.buf;
+                ed.visual_anchor = @min(v.anchor, b.len());
+                ed.cursor.pos = try motions.clampNormal(b, @min(v.cursor.pos, b.len()));
+                try ed.resetWant();
+                if (v.cursor.want == std.math.maxInt(usize)) ed.cursor.want = v.cursor.want;
+                ed.visual_kind = v.kind;
                 ed.message.clearRetainingCapacity();
                 ed.mode = .visual;
             },
@@ -474,7 +579,7 @@ pub const Editor = struct {
                 ed.cursor.pos = try surround.add(b, reg.start, reg.end, surround.marks(s.ch).?);
                 try ed.resetWant();
             },
-            .visual => unreachable,
+            .visual, .swap_ends => unreachable,
         }
     }
 
@@ -499,7 +604,7 @@ pub const Editor = struct {
             .target => |t| {
                 if (t.target == .object) {
                     const r = try ed.selectObject(t.target.object.kind, t.target.object.inner, t.args.count) orelse return;
-                    if (r.kind == .linewise) ed.visual_linewise = true;
+                    if (r.kind == .linewise) ed.visual_kind = .line;
                     const reg = try operators.region(&ed.buf, r);
                     ed.visual_anchor = reg.start;
                     ed.cursor.pos = try lastChar(&ed.buf, reg);
@@ -508,12 +613,22 @@ pub const Editor = struct {
                 }
                 try ed.runTarget(null, t.target, t.args);
             },
-            .visual => |v| try ed.applyVisual(v.action, v.count, null),
-            .visual_mode => |linewise| {
-                if (linewise == ed.visual_linewise) ed.mode = .normal else ed.visual_linewise = linewise;
+            .visual => |v| {
+                if (v.action == .block_insert and ed.visual_kind != .block) return;
+                try ed.applyVisual(v.action, v.count, null);
+            },
+            .visual_mode => |kind| {
+                if (kind == ed.visual_kind) ed.leaveVisual() else ed.visual_kind = kind;
+            },
+            .swap_ends => {
+                std.mem.swap(usize, &ed.visual_anchor, &ed.cursor.pos);
+                try ed.resetWant();
             },
             .scroll => |s| try ed.scroll(s.kind, s.count),
-            .command_line => ed.openCommandLine(),
+            .command_line => {
+                ed.leaveVisual();
+                ed.openCommandLine();
+            },
             else => {},
         }
     }
@@ -533,14 +648,38 @@ pub const Editor = struct {
         const b = &ed.buf;
         if (size) |s| {
             ed.visual_anchor = ed.cursor.pos;
-            ed.visual_linewise = s.linewise;
+            ed.visual_kind = s.kind;
             const n = @min(b.lineOf(ed.cursor.pos) + s.lines - 1, b.lineCount() - 1);
-            const base = if (s.lines == 1) ed.cursor.pos else b.lineStart(n);
-            ed.cursor.pos = @min(base + s.last_cols -| 1, b.lineEnd(n));
+            if (s.kind == .block) {
+                if (s.last_cols == std.math.maxInt(usize)) {
+                    ed.cursor.pos = b.lineEnd(n);
+                    ed.cursor.want = s.last_cols;
+                } else {
+                    const col = (try cellAt(b, ed.cursor.pos))[0];
+                    ed.cursor.pos = b.lineStart(n) + grapheme.byteAtColumn(try b.line(n), col + s.last_cols - 1, tab_width);
+                    try ed.resetWant();
+                }
+            } else {
+                const base = if (s.lines == 1) ed.cursor.pos else b.lineStart(n);
+                ed.cursor.pos = @min(base + s.last_cols -| 1, b.lineEnd(n));
+            }
+        }
+        if (ed.visual_kind == .block) {
+            switch (action) {
+                // `D X C` run to the line ends; `Y` takes whole lines.
+                .op => |o| switch (o.op) {
+                    .delete, .change, .lower, .upper, .toggle_case => return ed.applyBlock(action, o.linewise),
+                    .yank => if (!o.linewise) return ed.applyBlock(action, false),
+                    .indent, .outdent, .reindent => {},
+                },
+                .replace, .block_insert => return ed.applyBlock(action, false),
+                // The rest act on the block's whole lines.
+                .join, .surround => {},
+            }
         }
         var reg = try ed.selection();
         const lo = @min(ed.visual_anchor, ed.cursor.pos);
-        ed.mode = .normal;
+        ed.leaveVisual();
 
         const forced_lines = action == .op and action.op.linewise;
         if (forced_lines and !reg.linewise) {
@@ -549,7 +688,7 @@ pub const Editor = struct {
         const first = b.lineOf(reg.start);
         const last = b.lineOf(if (reg.end > reg.start) reg.end - 1 else reg.end);
         ed.visual_size = .{
-            .linewise = reg.linewise,
+            .kind = if (reg.linewise) .line else .char,
             .lines = last - first + 1,
             .last_cols = if (last == first) reg.end - reg.start else reg.end - b.lineStart(last),
         };
@@ -575,6 +714,103 @@ pub const Editor = struct {
                 ed.cursor.pos = if (reg.linewise) try surround.addLines(b, first, last, m, ed.indentUnit()) else try surround.add(b, reg.start, reg.end, m);
                 try ed.resetWant();
             },
+            .block_insert => unreachable,
+        }
+    }
+
+    /// Applies a visual-block operator; `to_eol` runs the block to the line ends.
+    /// A yank is plain text, the block's lines joined by line breaks.
+    fn applyBlock(ed: *Editor, action: pending.VisualAction, to_eol: bool) !void {
+        const b = &ed.buf;
+        const max = std.math.maxInt(usize);
+        var blk = try ed.block();
+        if (to_eol) blk.right = max;
+        ed.leaveVisual();
+        ed.visual_size = .{ .kind = .block, .lines = blk.last - blk.first + 1, .last_cols = if (blk.right == max) max else blk.right - blk.left };
+        if (!(action == .op and action.op.op == .yank)) {
+            b.startStep(ed.cursor.pos);
+            ed.record(.{ .visual = .{ .action = action, .count = 1 } });
+        }
+        switch (action) {
+            .op => |o| switch (o.op) {
+                .yank, .delete, .change => {
+                    ed.register.clearRetainingCapacity();
+                    try ed.blockText(blk, &ed.register);
+                    ed.register_linewise = false;
+                    if (o.op == .yank) {
+                        ed.cursor.pos = (try blockSpan(b, blk.first, blk)).start;
+                    } else {
+                        const at = try ed.deleteBlock(blk);
+                        if (o.op == .change) return ed.startBlockInsert(blk, at, blk.left, false);
+                        ed.cursor.pos = at;
+                    }
+                },
+                .lower, .upper, .toggle_case => {
+                    const mode: case.Mode = switch (o.op) {
+                        .lower => .lower,
+                        .upper => .upper,
+                        else => .toggle,
+                    };
+                    for (blk.first..blk.last + 1) |n| _ = try operators.changeCase(b, try blockSpan(b, n, blk), mode);
+                    ed.cursor.pos = (try blockSpan(b, blk.first, blk)).start;
+                },
+                .indent, .outdent, .reindent => unreachable,
+            },
+            .replace => |ch| {
+                for (blk.first..blk.last + 1) |n| try operators.replaceRegion(b, try blockSpan(b, n, blk), ch);
+                ed.cursor.pos = (try blockSpan(b, blk.first, blk)).start;
+            },
+            .block_insert => |append| {
+                if (!append) return ed.startBlockInsert(blk, (try blockSpan(b, blk.first, blk)).start, blk.left, false);
+                if (blk.right == max) return ed.startBlockInsert(blk, b.lineEnd(blk.first), max, true);
+                return ed.startBlockInsert(blk, try ed.padTo(blk.first, blk.right), blk.right, true);
+            },
+            .join, .surround => unreachable,
+        }
+        ed.cursor.pos = try motions.clampNormal(b, ed.cursor.pos);
+        try ed.resetWant();
+    }
+
+    fn startBlockInsert(ed: *Editor, blk: Block, at: usize, col: usize, pad: bool) !void {
+        ed.cursor.pos = at;
+        ed.insert_start = at;
+        ed.block_insert = .{ .first = blk.first, .last = blk.last, .col = col, .pad = pad };
+        ed.message.clearRetainingCapacity();
+        ed.mode = .insert;
+        try ed.resetWant();
+    }
+
+    /// Where column `col` starts on line `n`, padding the line with spaces
+    /// to reach it.
+    fn padTo(ed: *Editor, n: usize, col: usize) !usize {
+        const b = &ed.buf;
+        const text = try b.line(n);
+        const width = grapheme.columnOf(text, text.len, tab_width);
+        if (width >= col) return b.lineStart(n) + byteFromColumn(text, col);
+        const end = b.lineEnd(n);
+        const spaces = try ed.gpa.alloc(u8, col - width);
+        defer ed.gpa.free(spaces);
+        @memset(spaces, ' ');
+        try b.insert(end, spaces);
+        return end + spaces.len;
+    }
+
+    /// Inserts the text typed on the first line of a block insert into the
+    /// other lines. Nothing is copied if the insert left that line.
+    fn finishBlockInsert(ed: *Editor, bi: BlockInsert) !void {
+        const b = &ed.buf;
+        const start = ed.insert_start;
+        if (ed.cursor.pos <= start or b.lineOf(start) != bi.first or b.lineOf(ed.cursor.pos) != bi.first) return;
+        const text = try ed.gpa.dupe(u8, try b.table.slice(ed.gpa, start, ed.cursor.pos, &b.scratch));
+        defer ed.gpa.free(text);
+        for (bi.first + 1..bi.last + 1) |n| {
+            const at = if (bi.col == std.math.maxInt(usize))
+                b.lineEnd(n)
+            else if (bi.pad or grapheme.columnOf(try b.line(n), b.lineEnd(n) - b.lineStart(n), tab_width) >= bi.col)
+                try ed.padTo(n, bi.col)
+            else
+                continue;
+            try b.insert(at, text);
         }
     }
 
@@ -789,7 +1025,8 @@ pub const Editor = struct {
                 if (count) |c| ed.scroll_lines = c;
                 const amount = ed.scroll_lines orelse @max(h / 2, 1);
                 if (kind == .half_down) {
-                    if (line == last) return;
+                    // The view scrolls on past the end until the last line is at the top.
+                    if (ed.top >= last) return;
                     ed.top = @min(ed.top + amount, last);
                     target = @min(line + amount, last);
                 } else {
@@ -942,6 +1179,10 @@ pub const Editor = struct {
     fn leaveInsert(ed: *Editor) !void {
         const b = &ed.buf;
         try ed.dropAutoIndent();
+        if (ed.block_insert) |bi| {
+            ed.block_insert = null;
+            try ed.finishBlockInsert(bi);
+        }
         b.marks.last_insert = ed.cursor.pos;
         ed.mode = .normal;
         const n = b.lineOf(ed.cursor.pos);
@@ -1643,6 +1884,66 @@ test "visual repeat acts on the same amount of text" {
     try expectText(&e2, "gh");
 }
 
+test "visual u U o gv" {
+    var ed = try initText("abc def\nxyz");
+    defer ed.deinit();
+    try feed(&ed, "veU");
+    try expectText(&ed, "ABC def\nxyz");
+    try feed(&ed, "gvu");
+    try expectText(&ed, "abc def\nxyz");
+    // `o` moves the cursor to the other end; `h` then grows the start.
+    try feed(&ed, "wvlohd");
+    try expectText(&ed, "abcf\nxyz");
+    try feed(&ed, "gv<esc>");
+    try testing.expectEqual(@as(usize, 5), ed.visual_anchor);
+    try testing.expectEqual(@as(usize, 3), ed.cursor.pos);
+    try feed(&ed, "Vj<esc>gvd");
+    try expectText(&ed, "");
+}
+
+test "visual block" {
+    var ed = try initText("abcd\nefgh\nij\nklmn");
+    defer ed.deinit();
+    try feed(&ed, "l<C-v>jjjld");
+    try expectText(&ed, "ad\neh\ni\nkn");
+    try testing.expectEqualStrings("bc\nfg\nj\nlm", ed.register.items);
+    try testing.expect(!ed.register_linewise);
+    try feed(&ed, "u");
+    try feed(&ed, "gg0<C-v>jlU");
+    try expectText(&ed, "ABcd\nEFgh\nij\nklmn");
+    try feed(&ed, "<C-v>jjr-");
+    try expectText(&ed, "-Bcd\n-Fgh\n-j\nklmn");
+    // `$` runs every line to its end; `D` too.
+    try feed(&ed, "ll<C-v>j$d");
+    try expectText(&ed, "-B\n-F\n-j\nklmn");
+    try feed(&ed, "G0l<C-v>kD");
+    try expectText(&ed, "-B\n-F\n-\nk");
+    try feed(&ed, "gg<C-v>jj>");
+    try expectText(&ed, "\t-B\n\t-F\n\t-\nk");
+}
+
+test "visual block I A c and repeat" {
+    var ed = try initText("ab\ncd\n\nef");
+    defer ed.deinit();
+    try feed(&ed, "<C-v>jjjI# <esc>");
+    try expectText(&ed, "# ab\n# cd\n# \n# ef");
+    try feed(&ed, "u");
+    // `A` pads the empty line out to the block's right edge.
+    try feed(&ed, "gg<C-v>jjjA!<esc>");
+    try expectText(&ed, "a!b\nc!d\n !\ne!f");
+    try feed(&ed, "u");
+    // Lines that do not reach the block are skipped by `I` and `c`.
+    try feed(&ed, "ggl<C-v>jjjcX<esc>");
+    try expectText(&ed, "aX\ncX\n\neX");
+    try feed(&ed, "u");
+    try feed(&ed, "gg<C-v>j$A;<esc>");
+    try expectText(&ed, "ab;\ncd;\n\nef");
+    try feed(&ed, "jj.");
+    try expectText(&ed, "ab;\ncd;\n;\nef;");
+    try feed(&ed, "u");
+    try expectText(&ed, "ab;\ncd;\n\nef");
+}
+
 test "replace mode" {
     var ed = try initText("abcd");
     defer ed.deinit();
@@ -1743,6 +2044,18 @@ test "screen motions and scrolling" {
     try testing.expectEqual(@as(usize, 7), ed.top);
     try feed(&ed, "zt");
     try testing.expectEqual(@as(usize, 9), ed.top);
+    try feed(&ed, "gg");
+    ed.top = 0;
+    try feed(&ed, "<C-f><C-f><C-f><C-f><C-f>");
+    try testing.expectEqual(@as(usize, 9), ed.top);
+    // From the last line, <C-d> still scrolls until that line is at the top.
+    try feed(&ed, "ggG");
+    ed.top = 6;
+    try feed(&ed, "<C-d>");
+    try testing.expectEqual(@as(usize, 8), ed.top);
+    try feed(&ed, "<C-d><C-d>");
+    try testing.expectEqual(@as(usize, 9), ed.top);
+    try testing.expectEqual(@as(usize, 9), ed.buf.lineOf(ed.cursor.pos));
     try feed(&ed, "5zb");
     try testing.expectEqual(@as(usize, 1), ed.top);
     try testing.expectEqual(@as(usize, 4), ed.buf.lineOf(ed.cursor.pos));
