@@ -38,6 +38,9 @@ pub const Results = struct {
     total: usize,
     /// The walk is over.
     done: bool,
+    /// A directory's entries for the preview, not matches; `gen` counts
+    /// preview requests.
+    peek: bool = false,
     /// Why the walk stopped early.
     err: ?anyerror = null,
 
@@ -57,80 +60,117 @@ const Worker = struct {
     root: Io.Dir,
     thread: std.Thread = undefined,
 
-    /// Guards `query` and `dir`; the worker waits on `cond` for new ones.
+    /// Guards `query`, `dir` and `peek`; the worker waits on `cond` for
+    /// new ones.
     mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
     query: std.ArrayList(u8) = .empty,
     /// The browsed directory, from the walked one; empty for itself.
     dir: std.ArrayList(u8) = .empty,
+    /// The directory to list for the preview.
+    peek: std.ArrayList(u8) = .empty,
     /// Bumped with each query; the worker checks it to drop stale scoring.
     gen: std.atomic.Value(u64) = .init(0),
+    /// Bumped with each preview request; 0 before the first.
+    peek_gen: std.atomic.Value(u64) = .init(0),
     stop: std.atomic.Value(bool) = .init(false),
+
+    /// What the worker last answered, and its copies of the requests.
+    const State = struct {
+        query: std.ArrayList(u8) = .empty,
+        dir: std.ArrayList(u8) = .empty,
+        peek: std.ArrayList(u8) = .empty,
+        gen: ?u64 = null,
+        peek_gen: u64 = 0,
+    };
 
     fn run(w: *Worker) void {
         var arena = std.heap.ArenaAllocator.init(w.gpa);
         defer arena.deinit();
         var files: std.ArrayList([]const u8) = .empty;
         defer files.deinit(w.gpa);
-        var query: std.ArrayList(u8) = .empty;
-        defer query.deinit(w.gpa);
-        var dir: std.ArrayList(u8) = .empty;
-        defer dir.deinit(w.gpa);
+        var s: State = .{};
+        defer {
+            s.query.deinit(w.gpa);
+            s.dir.deinit(w.gpa);
+            s.peek.deinit(w.gpa);
+        }
         defer w.root.close(w.io);
-        const err = w.walk(arena.allocator(), &files, &query, &dir);
-        // Sent once the walk is over, then once per new query.
-        var gen = w.gen.load(.acquire);
-        var done_sent = false;
-        while (!w.stop.load(.acquire)) {
-            if (done_sent) {
+        const err: ?anyerror = if (w.walk(arena.allocator(), &files, &s)) |_| null else |e| e;
+        // Everything is sent again once the walk is over, then once per
+        // new request.
+        var again = true;
+        while (true) {
+            if (!again) {
                 w.mutex.lockUncancelable(w.io);
-                while (w.gen.load(.acquire) == gen and !w.stop.load(.acquire)) w.cond.waitUncancelable(w.io, &w.mutex);
+                while (s.gen == w.gen.load(.acquire) and s.peek_gen == w.peek_gen.load(.acquire) and !w.stop.load(.acquire)) w.cond.waitUncancelable(w.io, &w.mutex);
                 w.mutex.unlock(w.io);
-                if (w.stop.load(.acquire)) return;
             }
-            gen = w.takeQuery(&query, &dir) catch return;
-            const r = (w.score(files.items, query.items, dir.items, gen, true) catch return) orelse continue;
-            if (err) |_| {} else |e| r.err = e;
-            w.queue.push(w.gpa, .{ .picked = r }) catch {
-                r.destroy(w.gpa);
-                return;
-            };
-            done_sent = true;
+            if (w.stop.load(.acquire)) return;
+            w.post(files.items, &s, true, again, err) catch return;
+            again = false;
         }
     }
 
-    /// Walks the tree into `files`, posting matches as it goes.
-    fn walk(w: *Worker, arena: Allocator, files: *std.ArrayList([]const u8), query: *std.ArrayList(u8), dir: *std.ArrayList(u8)) !void {
+    /// Walks the tree into `files`, posting matches and the preview as it goes.
+    fn walk(w: *Worker, arena: Allocator, files: *std.ArrayList([]const u8), s: *State) !void {
         var walker = try Walker.init(w.gpa, w.io, w.root);
         defer walker.deinit(w.io);
         var last = Io.Timestamp.now(w.io, .awake);
-        var sent_gen: ?u64 = null;
         while (try walker.next(w.io)) |path| {
             try files.append(w.gpa, try arena.dupe(u8, path));
             if (files.items.len % 256 != 0) continue;
             if (w.stop.load(.acquire)) return;
             const now = Io.Timestamp.now(w.io, .awake);
-            if (sent_gen == w.gen.load(.acquire) and last.durationTo(now).toMilliseconds() < walk_post_ms) continue;
+            const asked = s.gen != w.gen.load(.acquire) or s.peek_gen != w.peek_gen.load(.acquire);
+            if (!asked and last.durationTo(now).toMilliseconds() < walk_post_ms) continue;
             last = now;
-            const gen = try w.takeQuery(query, dir);
-            const r = try w.score(files.items, query.items, dir.items, gen, false) orelse continue;
-            w.queue.push(w.gpa, .{ .picked = r }) catch |err| {
-                r.destroy(w.gpa);
-                return err;
-            };
-            sent_gen = gen;
+            try w.post(files.items, s, false, true, null);
         }
     }
 
-    /// Copies the current query and directory; returns their generation.
-    fn takeQuery(w: *Worker, query: *std.ArrayList(u8), dir: *std.ArrayList(u8)) !u64 {
-        w.mutex.lockUncancelable(w.io);
-        defer w.mutex.unlock(w.io);
-        query.clearRetainingCapacity();
-        try query.appendSlice(w.gpa, w.query.items);
-        dir.clearRetainingCapacity();
-        try dir.appendSlice(w.gpa, w.dir.items);
-        return w.gen.load(.acquire);
+    /// Posts the matches for the query and the preview's listing, each if
+    /// it was asked for since it was last posted, or always with `again`.
+    /// One that a newer request makes stale is left for the next call.
+    fn post(w: *Worker, files: []const []const u8, s: *State, done: bool, again: bool, err: ?anyerror) !void {
+        if (again or s.gen != w.gen.load(.acquire)) {
+            const gen = blk: {
+                w.mutex.lockUncancelable(w.io);
+                defer w.mutex.unlock(w.io);
+                s.query.clearRetainingCapacity();
+                try s.query.appendSlice(w.gpa, w.query.items);
+                s.dir.clearRetainingCapacity();
+                try s.dir.appendSlice(w.gpa, w.dir.items);
+                break :blk w.gen.load(.acquire);
+            };
+            if (try w.score(files, s.query.items, s.dir.items, gen, &w.gen, done)) |r| {
+                r.err = err;
+                try w.send(r);
+                s.gen = gen;
+            }
+        }
+        const peek_gen = w.peek_gen.load(.acquire);
+        if (peek_gen != 0 and (again or s.peek_gen != peek_gen)) {
+            const gen = blk: {
+                w.mutex.lockUncancelable(w.io);
+                defer w.mutex.unlock(w.io);
+                s.peek.clearRetainingCapacity();
+                try s.peek.appendSlice(w.gpa, w.peek.items);
+                break :blk w.peek_gen.load(.acquire);
+            };
+            if (try w.score(files, "", s.peek.items, gen, &w.peek_gen, done)) |r| {
+                r.peek = true;
+                try w.send(r);
+                s.peek_gen = gen;
+            }
+        }
+    }
+
+    fn send(w: *Worker, r: *Results) !void {
+        w.queue.push(w.gpa, .{ .picked = r }) catch |err| {
+            r.destroy(w.gpa);
+            return err;
+        };
     }
 
     /// `path` is from the browsed directory, without a trailing `/`.
@@ -142,8 +182,9 @@ const Worker = struct {
         return a.index < b.index;
     }
 
-    /// The best matches of `files` below `dir`; null if a newer query came in.
-    fn score(w: *Worker, files: []const []const u8, query: []const u8, dir: []const u8, gen: u64, done: bool) !?*Results {
+    /// The best matches of `files` below `dir`; null if `current` moved
+    /// past `gen` meanwhile.
+    fn score(w: *Worker, files: []const []const u8, query: []const u8, dir: []const u8, gen: u64, current: *const std.atomic.Value(u64), done: bool) !?*Results {
         const dir_len = if (dir.len == 0) 0 else dir.len + 1;
         var top: std.ArrayList(Hit) = .empty;
         defer top.deinit(w.gpa);
@@ -154,7 +195,7 @@ const Worker = struct {
         // to each other: it is listed once, at the first of them.
         var last_dir: []const u8 = "";
         for (files, 0..) |f, i| {
-            if (i % 1024 == 1023 and w.gen.load(.acquire) != gen) return null;
+            if (i % 1024 == 1023 and current.load(.acquire) != gen) return null;
             if (dir.len > 0 and !(f.len > dir.len and std.mem.startsWith(u8, f, dir) and f[dir.len] == '/')) continue;
             total += 1;
             var hit: Hit = .{ .score = 0, .index = @intCast(i), .path = f[dir_len..], .dir = false };
@@ -232,6 +273,13 @@ pub const Picker = struct {
     scroll: usize = 0,
     /// The selected file's preview, kept while it stays selected.
     preview: ?Preview = null,
+    /// The selected directory last asked for, as a result path, and its
+    /// entries once they arrive.
+    peeked: std.ArrayList(u8) = .empty,
+    peek_gen: u64 = 0,
+    peek: ?*Results = null,
+    /// The walked directory's absolute path.
+    root_path: []u8,
 
     /// Starts walking `root_path` and browsing `start`, a directory below
     /// it; paths are relative to `root_path`.
@@ -241,6 +289,9 @@ pub const Picker = struct {
         try dir.appendSlice(gpa, start);
         const root = try Io.Dir.cwd().openDir(io, root_path, .{});
         errdefer root.close(io);
+        var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const abs = try gpa.dupe(u8, path_buf[0..try root.realPath(io, &path_buf)]);
+        errdefer gpa.free(abs);
         const w = try gpa.create(Worker);
         errdefer gpa.destroy(w);
         w.* = .{ .gpa = gpa, .io = io, .queue = queue, .session = session, .root = undefined };
@@ -249,7 +300,7 @@ pub const Picker = struct {
         w.root = try Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true });
         errdefer w.root.close(io);
         w.thread = try std.Thread.spawn(.{}, Worker.run, .{w});
-        return .{ .gpa = gpa, .io = io, .session = session, .worker = w, .root = root, .dir = dir };
+        return .{ .gpa = gpa, .io = io, .session = session, .worker = w, .root = root, .dir = dir, .root_path = abs };
     }
 
     pub fn close(p: *Picker) void {
@@ -261,12 +312,37 @@ pub const Picker = struct {
         w.thread.join();
         w.query.deinit(p.gpa);
         w.dir.deinit(p.gpa);
+        w.peek.deinit(p.gpa);
         p.gpa.destroy(w);
         if (p.results) |r| r.destroy(p.gpa);
+        if (p.peek) |r| r.destroy(p.gpa);
         if (p.preview) |*v| v.deinit(p.io);
         p.query.deinit(p.gpa);
         p.dir.deinit(p.gpa);
+        p.peeked.deinit(p.gpa);
+        p.gpa.free(p.root_path);
         p.root.close(p.io);
+    }
+
+    /// The selected directory's entries, asking the worker for them if the
+    /// selection changed; null for a file or until they arrive.
+    pub fn peekSelected(p: *Picker) !?*Results {
+        const path = p.selection() orelse return null;
+        if (!std.mem.endsWith(u8, path, "/")) return null;
+        if (!std.mem.eql(u8, p.peeked.items, path)) {
+            p.peeked.clearRetainingCapacity();
+            try p.peeked.appendSlice(p.gpa, path);
+            const w = p.worker;
+            w.mutex.lockUncancelable(p.io);
+            defer w.mutex.unlock(p.io);
+            w.peek.clearRetainingCapacity();
+            try w.peek.appendSlice(p.gpa, path[0 .. path.len - 1]);
+            p.peek_gen += 1;
+            w.peek_gen.store(p.peek_gen, .release);
+            w.cond.signal(p.io);
+        }
+        const r = p.peek orelse return null;
+        return if (r.gen == p.peek_gen) r else null;
     }
 
     /// The selected file's preview, loading it if the selection changed;
@@ -315,6 +391,11 @@ pub const Picker = struct {
     /// Takes results from the worker; ones for an older query are kept
     /// until newer ones arrive.
     pub fn receive(p: *Picker, r: *Results) void {
+        if (r.peek) {
+            if (p.peek) |o| o.destroy(p.gpa);
+            p.peek = r;
+            return;
+        }
         const old = p.results;
         p.results = r;
         if (old) |o| {
@@ -346,7 +427,8 @@ pub const Picker = struct {
 const testing = std.testing;
 const Message = @import("../loop.zig").Message;
 
-/// Waits for the final results of the picker's current query.
+/// Waits for the final results of the picker's current query, and of the
+/// preview if one was asked for.
 fn settle(pk: *Picker, q: *Queue) !void {
     var m: std.ArrayList(Message) = .empty;
     defer m.deinit(testing.allocator);
@@ -357,8 +439,10 @@ fn settle(pk: *Picker, q: *Queue) !void {
         try q.take(testing.allocator, &m);
         try testing.expect(m.items.len > 0);
         for (m.items) |msg| pk.receive(msg.picked);
-        const r = pk.results.?;
-        if (r.done and r.gen == pk.gen) return;
+        const r = pk.results orelse continue;
+        if (!r.done or r.gen != pk.gen) continue;
+        if (pk.peek_gen == 0) return;
+        if (pk.peek) |v| if (v.done and v.gen == pk.peek_gen) return;
     }
 }
 
@@ -422,6 +506,14 @@ test "browsing directories" {
     try p.up();
     try settle(&p, &queue);
     try expectPaths(&p, &.{ "A.txt", "b.txt", "ex/", "Zed/" });
+    // A selected directory's entries, for the preview.
+    p.move(2);
+    try testing.expectEqual(@as(?*Results, null), try p.peekSelected());
+    try settle(&p, &queue);
+    const v = (try p.peekSelected()).?;
+    try testing.expectEqual(@as(usize, 3), v.dir_len);
+    try testing.expectEqual(@as(usize, 3), v.paths.len);
+    for ([_][]const u8{ "ex/top.rs", "ex/01/", "ex/02/" }, v.paths) |a, b| try testing.expectEqualStrings(a, b);
     // Already at the walked directory.
     try p.up();
     try testing.expectEqualStrings("", p.dir.items);

@@ -62,11 +62,13 @@ pub const Ui = struct {
     /// Control characters and other stand-ins (`ui.virtual`).
     virtual: Style = .{ .attrs = .{ .dim = true } },
     /// The picker: its border (`ui.window`), selected row (`ui.text.focus`),
-    /// counts (`ui.text.inactive`) and matched characters (`special`).
+    /// counts (`ui.text.inactive`), matched characters (`special`) and
+    /// directories (`ui.text.directory`).
     window: Style = .{},
     text_focus: Style = .{ .attrs = .{ .reverse = true } },
     text_inactive: Style = .{ .attrs = .{ .dim = true } },
     special: Style = .{ .attrs = .{ .bold = true } },
+    directory: Style = .{},
     err: Style = .{},
 
     fn from(t: *const Theme) Ui {
@@ -92,6 +94,7 @@ pub const Ui = struct {
             .text_focus = t.resolve("ui.text.focus", d.text_focus),
             .text_inactive = t.resolve("ui.text.inactive", d.text_inactive),
             .special = t.resolve("special", d.special),
+            .directory = t.resolve("ui.text.directory", d.directory),
             .err = t.resolve("error", d.err),
         };
     }

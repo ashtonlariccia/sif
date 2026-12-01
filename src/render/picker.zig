@@ -23,10 +23,13 @@ pub fn draw(ed: *Editor, p: *Picker, g: *Grid, arena: std.mem.Allocator) !view.C
     const my: u16 = if (g.height >= 12) g.height / 20 + 1 else 0;
     const w = g.width - 2 * mx;
     const h = g.height - 2 * my;
-    if (w < 8 or h < 5) return .{ .x = 0, .y = 0, .shape = .hidden };
+    if (w < 8 or h < 6) return .{ .x = 0, .y = 0, .shape = .hidden };
     const base = patch(ui.background, ui.text);
     const border = patch(base, ui.window);
+    const status = patch(base, ui.statusline);
+    const dir_style = patch(base, ui.directory);
     const list_w = if (w >= preview_min_width) w / 2 else w;
+    const status_y = my + h - 2;
     try box(g, mx, my, list_w, h, border, base);
 
     // The prompt, with the counts on the right.
@@ -49,7 +52,7 @@ pub fn draw(ed: *Editor, p: *Picker, g: *Grid, arena: std.mem.Allocator) !view.C
     for (x..right) |col| try g.set(@intCast(col), my + 2, "─", false, border);
 
     // The matches.
-    const rows = h - 4;
+    const rows = h - 5;
     if (p.selected < p.scroll) p.scroll = p.selected;
     if (p.selected >= p.scroll + rows) p.scroll = p.selected + 1 - rows;
     if (p.results) |r| {
@@ -57,20 +60,24 @@ pub fn draw(ed: *Editor, p: *Picker, g: *Grid, arena: std.mem.Allocator) !view.C
             const y = my + 3 + @as(u16, @intCast(i - p.scroll));
             const row_style = if (i == p.selected) patch(base, ui.text_focus) else base;
             g.fill(x, right, y, row_style);
-            try drawPath(g, x + 1, right, y, path[r.dir_len..], p.query.items, row_style, patch(row_style, ui.special), arena);
+            const style = if (std.mem.endsWith(u8, path, "/")) patch(row_style, ui.directory) else row_style;
+            try drawPath(g, x + 1, right, y, path[r.dir_len..], p.query.items, style, patch(style, ui.special), arena);
         }
     }
+    g.fill(x, right, status_y, status);
+    try drawPath(g, x + 1, right, status_y, p.root_path, "", status, status, arena);
 
     if (list_w < w) {
         const px = mx + list_w;
         const pw = w - list_w;
         try box(g, px, my, pw, h, border, base);
+        const lines = h - 3;
         if (try p.previewSelected(&ed.langs)) |v| {
             if (v.note) |note| {
                 _ = try g.print(px + 2, my + 1, px + pw - 1, note, patch(base, ui.text_inactive));
             } else {
                 const b = &v.buf;
-                const last = @min(b.lineCount(), h - 2) - 1;
+                const last = @min(b.lineCount(), lines) - 1;
                 const styles: []const u16 = if (v.syntax) |*s| try s.highlight(&ed.langs, ed.io, b, arena, 0, b.lineEnd(last)) else &.{};
                 const ctx: view.LineStyles = .{ .theme = &ed.config.theme, .pattern = null, .sel = null, .bracket = null };
                 for (0..last + 1) |n| {
@@ -79,6 +86,16 @@ pub fn draw(ed: *Editor, p: *Picker, g: *Grid, arena: std.mem.Allocator) !view.C
                     try view.drawLine(g, try b.line(n), px + 1, my + 1 + @as(u16, @intCast(n)), 0, pw - 2, base, start, &ctx, line_styles);
                 }
             }
+        } else if (try p.peekSelected()) |r| {
+            for (r.paths[0..@min(r.paths.len, lines)], 0..) |path, n| {
+                const style = if (std.mem.endsWith(u8, path, "/")) dir_style else base;
+                try drawPath(g, px + 2, px + pw - 1, my + 1 + @as(u16, @intCast(n)), path[r.dir_len..], "", style, style, arena);
+            }
+        }
+        g.fill(px + 1, px + pw - 1, status_y, status);
+        if (p.selection()) |sel| {
+            const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ p.root_path, sel });
+            try drawPath(g, px + 2, px + pw - 1, status_y, full, "", status, status, arena);
         }
     }
     return .{ .x = @min(cx, right - 1), .y = my + 1, .shape = .bar, .color = ui.cursor_insert.bg };
@@ -143,8 +160,8 @@ fn rowText(g: *const Grid, y: u16, out: []u8) []const u8 {
     return out[0..len];
 }
 
-/// Hands the worker's messages to the editor until the current query's
-/// final results are in.
+/// Hands the worker's messages to the editor until the final results for
+/// the current query, and for the preview if one was asked for, are in.
 fn settle(ed: *Editor, q: *loop.Queue) !void {
     var msgs: std.ArrayList(loop.Message) = .empty;
     defer msgs.deinit(testing.allocator);
@@ -156,7 +173,10 @@ fn settle(ed: *Editor, q: *loop.Queue) !void {
         try testing.expect(msgs.items.len > 0);
         for (msgs.items) |m| try ed.handleMessage(m);
         const p = &ed.picker.?;
-        if (p.results) |r| if (r.done and r.gen == p.gen) return;
+        const r = p.results orelse continue;
+        if (!r.done or r.gen != p.gen) continue;
+        if (p.peek_gen == 0) return;
+        if (p.peek) |pk| if (pk.done and pk.gen == p.peek_gen) return;
     }
 }
 
@@ -184,8 +204,22 @@ test "picker keys and drawing" {
     defer frame.deinit();
     var row: [512]u8 = undefined;
 
-    // Space on a directory browses it, and Left goes back up.
+    // A selected directory's entries are asked for when drawing, and shown
+    // in the preview once they arrive.
     try ed.handleKey(.{ .code = .down });
+    _ = try view.draw(&ed, &g, frame.allocator());
+    try settle(&ed, &queue);
+    g.clear();
+    _ = try view.draw(&ed, &g, frame.allocator());
+    try testing.expect(std.mem.indexOf(u8, rowText(&g, 2, &row), "editor.zig") != null);
+    // The status bars: the walked directory, and the selected path.
+    const base = std.fs.path.basename(dir);
+    const status = rowText(&g, 9, &row);
+    const first = std.mem.indexOf(u8, status, base).?;
+    const second = std.mem.indexOf(u8, status[first + base.len ..], base).?;
+    try testing.expect(std.mem.startsWith(u8, status[first + base.len + second + base.len ..], "/src/"));
+
+    // Space on a directory browses it, and Left goes back up.
     try ed.handleKey(.{ .code = .{ .char = ' ' } });
     try settle(&ed, &queue);
     try testing.expectEqualStrings("src/editor.zig", ed.picker.?.selection().?);
