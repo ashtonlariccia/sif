@@ -27,6 +27,8 @@
         src = self;
         nativeBuildInputs = [ pkgs.zig_0_17.hook pkgs.pkg-config ];
         buildInputs = [ pkgs.tree-sitter ];
+        # The zig hook passes -j$NIX_BUILD_CORES first; the last -j wins.
+        zigBuildFlags = [ "-j4" ];
         # zig build installs runtime/, grammars included, next to bin/sf.
         preBuild = ''
           ln -s ${grammars} runtime/grammars
