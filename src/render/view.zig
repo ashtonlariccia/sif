@@ -18,8 +18,7 @@ pub const Shape = enum { block, bar, underline };
 
 pub const Cursor = struct { x: u16, y: u16, shape: Shape };
 
-/// Draws the editor into `g`. `frame` holds this frame's temporary data.
-pub fn draw(ed: *Editor, g: *Grid, frame: std.mem.Allocator) !Cursor {
+pub fn draw(ed: *Editor, g: *Grid) !Cursor {
     const b = &ed.buf;
     const count = b.lineCount();
     const gutter: u16 = @intCast(@max(3, std.math.log10_int(count) + 1) + 1);
@@ -60,12 +59,6 @@ pub fn draw(ed: *Editor, g: *Grid, frame: std.mem.Allocator) !Cursor {
     else
         null;
 
-    // Indent of each visible line, in columns; null for blank lines.
-    const rows = if (ed.top < count) @min(text_h, count - ed.top) else 0;
-    const indents = try frame.alloc(?usize, rows);
-    defer frame.free(indents);
-    for (indents, 0..) |*indent, row| indent.* = indentOf(try b.line(ed.top + row));
-
     for (0..text_h) |row| {
         const n = ed.top + row;
         if (n >= count) break;
@@ -78,7 +71,6 @@ pub fn draw(ed: *Editor, g: *Grid, frame: std.mem.Allocator) !Cursor {
         _ = try g.print(gutter - 1 - @as(u16, @intCast(s.len)), y, gutter - 1, s, style);
         const bg = if (n == cur_line) theme.cursor_line else theme.background;
         try drawLine(g, try b.line(n), gutter, y, ed.left, text_w, bg, ed.highlightPattern(), b.lineStart(n), sel, bracket);
-        try drawGuides(g, guideLevel(indents, row), gutter, y, ed.left, text_w);
     }
 
     try drawStatus(ed, g, text_h, cur_line, cur_col);
@@ -102,50 +94,6 @@ pub fn draw(ed: *Editor, g: *Grid, frame: std.mem.Allocator) !Cursor {
             else => .block,
         },
     };
-}
-
-/// Display columns of `text`'s leading white space, or null if the line is
-/// blank.
-fn indentOf(text: []const u8) ?usize {
-    var cols: usize = 0;
-    for (text) |c| switch (c) {
-        ' ' => cols += 1,
-        '\t' => cols += tab_width - cols % tab_width,
-        else => return cols,
-    };
-    return null;
-}
-
-/// How deep the guides on visible row `row` go. A blank line carries the
-/// guides of the shallower of the nearest non-blank lines above and below,
-/// looking only at lines on screen.
-fn guideLevel(indents: []const ?usize, row: usize) usize {
-    if (indents[row]) |i| return i;
-    var above: ?usize = null;
-    var r = row;
-    while (r > 0 and above == null) {
-        r -= 1;
-        above = indents[r];
-    }
-    var below: ?usize = null;
-    for (indents[row + 1 ..]) |i| if (i) |v| {
-        below = v;
-        break;
-    };
-    if (above != null and below != null) return @min(above.?, below.?);
-    return above orelse below orelse 0;
-}
-
-/// Indent guides: a line at every indent level inside `level` columns of
-/// leading white space, skipping the first level (column 0). Cells keep
-/// their background.
-fn drawGuides(g: *Grid, level: usize, x0: u16, y: u16, left: usize, width: usize) !void {
-    var col: usize = defaults.indent_width;
-    while (col < level) : (col += defaults.indent_width) {
-        if (col < left or col >= left + width) continue;
-        const cell = g.at(@intCast(x0 + col - left), y);
-        try g.set(@intCast(x0 + col - left), y, defaults.indent_guide, false, .{ .fg = theme.indent_guide, .bg = cell.style.bg });
-    }
 }
 
 /// Byte offsets `start..end` in the buffer.
@@ -264,7 +212,7 @@ test "draws gutter, text, statusline and scrolls to the cursor" {
     defer g.deinit();
     var row: [64]u8 = undefined;
 
-    var cur = try draw(&ed, &g, testing.allocator);
+    var cur = try draw(&ed, &g);
     try testing.expectEqualStrings("  1 one", rowText(&g, 0, &row));
     try testing.expectEqualStrings("  1     tab", rowText(&g, 1, &row));
     try testing.expectEqualStrings("  2 界x", rowText(&g, 2, &row));
@@ -273,7 +221,7 @@ test "draws gutter, text, statusline and scrolls to the cursor" {
 
     ed.cursor.pos = ed.buf.lineStart(4) + 2;
     g.clear();
-    cur = try draw(&ed, &g, testing.allocator);
+    cur = try draw(&ed, &g);
     try testing.expectEqual(@as(usize, 2), ed.top);
     try testing.expectEqualStrings("  2 界x", rowText(&g, 0, &row));
     try testing.expectEqualStrings("  1 ^A", rowText(&g, 1, &row));
@@ -283,7 +231,7 @@ test "draws gutter, text, statusline and scrolls to the cursor" {
     // Normal-mode cursor on a tab sits on its last column.
     ed.cursor.pos = ed.buf.lineStart(1);
     g.clear();
-    cur = try draw(&ed, &g, testing.allocator);
+    cur = try draw(&ed, &g);
     try testing.expectEqual(Cursor{ .x = 7, .y = 0, .shape = .block }, cur);
 }
 
@@ -298,7 +246,7 @@ test "scrolls horizontally" {
     defer g.deinit();
     var row: [64]u8 = undefined;
     ed.cursor.pos = 20;
-    const cur = try draw(&ed, &g, testing.allocator);
+    const cur = try draw(&ed, &g);
     try testing.expectEqual(@as(usize, 13), ed.left);
     try testing.expectEqualStrings("  1 nopqrstu", rowText(&g, 0, &row));
     try testing.expectEqual(Cursor{ .x = 11, .y = 0, .shape = .block }, cur);
@@ -314,40 +262,11 @@ test "matching bracket is drawn bold and underlined" {
     var g = try Grid.init(testing.allocator, 20, 5);
     defer g.deinit();
     ed.cursor.pos = 1;
-    _ = try draw(&ed, &g, testing.allocator);
+    _ = try draw(&ed, &g);
     try testing.expect(g.at(4 + 3, 0).style.attrs.underline);
     try testing.expect(!g.at(4 + 1, 0).style.attrs.underline);
     ed.cursor.pos = 5;
     g.clear();
-    _ = try draw(&ed, &g, testing.allocator);
+    _ = try draw(&ed, &g);
     for (g.cells) |c| try testing.expect(!c.style.attrs.underline);
-}
-
-test "indent guides skip the first level and carry through blank lines" {
-    var ed: Editor = .{
-        .gpa = testing.allocator,
-        .io = testing.io,
-        .buf = try Buffer.initBytes(testing.allocator, "a\n    b\n        c\n\n\tx\n        d\ne"),
-    };
-    defer ed.deinit();
-    var g = try Grid.init(testing.allocator, 24, 9);
-    defer g.deinit();
-    var row: [128]u8 = undefined;
-    _ = try draw(&ed, &g, testing.allocator);
-    try testing.expectEqualStrings("  1     b", rowText(&g, 1, &row));
-    try testing.expectEqualStrings("  2     │   c", rowText(&g, 2, &row));
-    // Blank: the shallower of "        c" and "\tx" (4 columns) gives no guide.
-    try testing.expectEqualStrings("  3", rowText(&g, 3, &row));
-    try testing.expectEqualStrings("  5     │   d", rowText(&g, 5, &row));
-    try testing.expectEqual(theme.indent_guide, g.at(8, 2).style.fg);
-
-    var e2: Editor = .{
-        .gpa = testing.allocator,
-        .io = testing.io,
-        .buf = try Buffer.initBytes(testing.allocator, "        a\n\n        b"),
-    };
-    defer e2.deinit();
-    g.clear();
-    _ = try draw(&e2, &g, testing.allocator);
-    try testing.expectEqualStrings("  1     │", rowText(&g, 1, &row));
 }
