@@ -130,10 +130,14 @@ pub const Editor = struct {
     /// Takes ownership of `langs`; `cfg` must outlive the editor.
     pub fn init(gpa: Allocator, io: Io, path: ?[]const u8, cfg: *const config.Config, langs: language.Languages, queue: ?*loop.Queue) !Editor {
         var ls = langs;
-        errdefer ls.deinit(gpa);
-        const buf = if (path) |p| try Buffer.open(gpa, io, p) else try Buffer.initBytes(gpa, "");
+        const opened = if (path) |p| Buffer.open(gpa, io, p) else Buffer.initBytes(gpa, "");
+        const buf = opened catch |err| {
+            ls.deinit(gpa);
+            return err;
+        };
         ls.queue = queue;
         ls.theme = &cfg.theme;
+        // From here `ed` owns `ls`.
         var ed: Editor = .{ .gpa = gpa, .io = io, .buf = buf, .config = cfg, .langs = ls, .queue = queue };
         errdefer ed.deinit();
         try ed.loadSyntax();
@@ -646,9 +650,12 @@ pub const Editor = struct {
                 try ed.updateSyntax();
                 var arena = std.heap.ArenaAllocator.init(ed.gpa);
                 defer arena.deinit();
-                const levels = if (ed.syntax) |*s| try s.indentLevels(b, arena.allocator(), first, last) else null;
-                if (levels) |l| {
-                    ed.cursor.pos = try operators.setIndent(b, first, l, ed.indentUnit().unit);
+                if (try ed.indentCols(arena.allocator(), first, last, true)) |cols| {
+                    // Blank lines stay blank.
+                    for (cols, first..) |*c, n| {
+                        if (std.mem.indexOfNone(u8, try b.line(n), " \t") == null) c.* = null;
+                    }
+                    ed.cursor.pos = try operators.setIndent(b, first, cols, ed.indentUnit());
                 } else {
                     try ed.setMessage(true, "no indent rules for this file", .{});
                 }
@@ -962,7 +969,7 @@ pub const Editor = struct {
             .esc => return ed.leaveInsert(),
             .left, .right, .up, .down => return ed.arrow(key.code, .{ .insert = .i }),
             .enter => try ed.newline(),
-            .tab => try ed.insertText("\t"),
+            .tab => try ed.insertTab(),
             .backspace => try ed.backspace(),
             .delete => try ed.deleteForward(),
             .paste => |len| {
@@ -1072,29 +1079,72 @@ pub const Editor = struct {
         try ed.indentLine(b.lineOf(ed.cursor.pos));
     }
 
-    /// Sets the indent of line `n`, just opened, from the language's indent
-    /// query. Without one the line is left alone, as in vim by default. A
-    /// cursor in the old indent moves to the end of the new one.
-    fn indentLine(ed: *Editor, n: usize) !void {
+    /// Indent widths in columns for lines `first..last`, like Helix's
+    /// default "hybrid" heuristic: the nearest non-blank line above keeps
+    /// its indent, and each line is indented from the one before by the
+    /// difference of their levels in the indent query. Without a line above,
+    /// the levels are used as they are. With `keep_text`, lines inside a
+    /// string or comment spanning lines get null: their indent is part of
+    /// the text. Null without an indent query.
+    fn indentCols(ed: *Editor, arena: Allocator, first: usize, last: usize, keep_text: bool) !?[]?usize {
         const b = &ed.buf;
         try ed.updateSyntax();
+        const s = if (ed.syntax) |*s| s else return null;
+        var anchor: ?usize = null;
+        var r = first;
+        while (r > 0) {
+            r -= 1;
+            if (std.mem.indexOfNone(u8, try b.line(r), " \t") != null) {
+                anchor = r;
+                break;
+            }
+        }
+        const from = anchor orelse first;
+        const levels = try s.indentLevels(b, arena, from, last) orelse return null;
+        const ind = ed.indentUnit();
+        const unit: i64 = @intCast(operators.unitCols(ind));
+        var prev_cols: i64 = 0;
+        var prev_level: i64 = 0;
+        if (anchor) |a| {
+            const text = try b.line(a);
+            prev_cols = @intCast(operators.indentCols(text[0..std.mem.indexOfNone(u8, text, " \t").?], ind.tab_width));
+            prev_level = levels[0];
+        }
+        const cols = try arena.alloc(?usize, last - first + 1);
+        for (cols, levels[first - from ..], first..) |*c, level, n| {
+            const text = try b.line(n);
+            if (keep_text and s.inStringBody(b.lineStart(n) + (std.mem.indexOfNone(u8, text, " \t") orelse 0))) {
+                c.* = null;
+                continue;
+            }
+            const w = @max(0, prev_cols + (@as(i64, level) - prev_level) * unit);
+            c.* = @intCast(w);
+            prev_cols = w;
+            prev_level = level;
+        }
+        return cols;
+    }
+
+    /// Sets the indent of line `n`, just opened, from the language's indent
+    /// query (see `indentCols`). Without one the line is left alone, as in
+    /// vim by default. A cursor in the old indent moves to the end of the
+    /// new one.
+    fn indentLine(ed: *Editor, n: usize) !void {
+        const b = &ed.buf;
         var arena = std.heap.ArenaAllocator.init(ed.gpa);
         defer arena.deinit();
-        const s = if (ed.syntax) |*s| s else return;
-        const level = try s.indentLevel(b, arena.allocator(), n) orelse return;
-        var indent: std.ArrayList(u8) = .empty;
-        for (0..level) |_| try indent.appendSlice(arena.allocator(), ed.indentUnit().unit);
+        const cols = (try ed.indentCols(arena.allocator(), n, n, false)) orelse return;
         const text = try b.line(n);
         const old = std.mem.indexOfNone(u8, text, " \t") orelse text.len;
         const start = b.lineStart(n);
         const in_indent = ed.cursor.pos >= start and ed.cursor.pos <= start + old;
-        try b.delete(start, start + old);
-        try b.insert(start, indent.items);
+        _ = try operators.setIndent(b, n, cols, ed.indentUnit());
+        const new = (std.mem.indexOfNone(u8, try b.line(n), " \t") orelse b.lineEnd(n) - start);
         if (in_indent) {
-            ed.cursor.pos = start + indent.items.len;
+            ed.cursor.pos = start + new;
             ed.auto_indent = ed.cursor.pos;
         } else if (ed.cursor.pos > start) {
-            ed.cursor.pos = ed.cursor.pos + indent.items.len - old;
+            ed.cursor.pos = ed.cursor.pos + new - old;
         }
     }
 
@@ -1138,6 +1188,21 @@ pub const Editor = struct {
         try b.delete(pos, end);
     }
 
+    /// Tab: a tab, or with a spaces indent unit, spaces to the next multiple
+    /// of it, like vim's expandtab with softtabstop.
+    fn insertTab(ed: *Editor) !void {
+        const ind = ed.indentUnit();
+        if (std.mem.eql(u8, ind.unit, "\t")) return ed.insertText("\t");
+        const b = &ed.buf;
+        const n = b.lineOf(ed.cursor.pos);
+        const col = grapheme.columnOf(try b.line(n), ed.cursor.pos - b.lineStart(n), ind.tab_width);
+        const spaces = ind.unit.len - col % ind.unit.len;
+        const text = try ed.gpa.alloc(u8, spaces);
+        defer ed.gpa.free(text);
+        @memset(text, ' ');
+        try ed.insertText(text);
+    }
+
     fn backspace(ed: *Editor) !void {
         const b = &ed.buf;
         if (ed.cursor.pos == 0) return;
@@ -1149,6 +1214,19 @@ pub const Editor = struct {
         }
         const n = b.lineOf(ed.cursor.pos);
         const start = b.lineStart(n);
+        // With a spaces indent unit, spaces go back to the previous stop,
+        // like vim's softtabstop.
+        const ind = ed.indentUnit();
+        if (!std.mem.eql(u8, ind.unit, "\t") and ed.cursor.pos > start and b.table.byteAt(ed.cursor.pos - 1) == ' ') {
+            var col = grapheme.columnOf(try b.line(n), ed.cursor.pos - start, ind.tab_width);
+            const stop = col - ((col - 1) % ind.unit.len + 1);
+            var from = ed.cursor.pos;
+            while (col > stop and from > start and b.table.byteAt(from - 1) == ' ') {
+                from -= 1;
+                col -= 1;
+            }
+            return ed.deleteBack(from);
+        }
         const from = if (ed.cursor.pos == start)
             ed.cursor.pos - 1
         else
@@ -2031,4 +2109,82 @@ test "Ctrl+Shift+C copies to the clipboard, not the registers" {
 fn testLangs() !language.Languages {
     var diag: language.Diagnostic = .{};
     return language.Languages.init(testing.allocator, testing.io, &.{"runtime"}, null, &diag);
+}
+
+test "nix: = keeps let/in, strings and their contents as nixfmt lays them out" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const text =
+        \\{ pkgs, ... }:
+        \\let
+        \\  quiet = pkgs.runCommand "q" { } ''
+        \\    substituteInPlace $out \
+        \\      --replace-fail a b
+        \\  '';
+        \\in
+        \\{
+        \\  programs.zsh = {
+        \\    enable = true;
+        \\    init = ''
+        \\      source x
+        \\    '';
+        \\  };
+        \\  value =
+        \\    f 1;
+        \\}
+    ;
+    var ed = try initFile(&tmp, "a.nix", text ++ "\n");
+    defer ed.deinit();
+    try feed(&ed, "gg=G");
+    try expectText(&ed, text);
+}
+
+test "nix: typing new lines, Tab and Backspace use two spaces" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ed = try initFile(&tmp, "a.nix", "let\n  s = ''\n    a\n  '';\nin\n{\n  e = {\n  };\n}\n");
+    defer ed.deinit();
+    // In an attrset.
+    try feed(&ed, "7Gox = 1;<esc>");
+    try expectText(&ed, "let\n  s = ''\n    a\n  '';\nin\n{\n  e = {\n    x = 1;\n  };\n}");
+    // Inside a string, after it, and after `in`.
+    try feed(&ed, "3Gob<esc>");
+    try expectText(&ed, "let\n  s = ''\n    a\n    b\n  '';\nin\n{\n  e = {\n    x = 1;\n  };\n}");
+    try feed(&ed, "5Got = 2;<esc>");
+    try expectText(&ed, "let\n  s = ''\n    a\n    b\n  '';\n  t = 2;\nin\n{\n  e = {\n    x = 1;\n  };\n}");
+    // Tab and Backspace go by two-space stops.
+    try feed(&ed, "Go<tab>y<bs><bs><tab><tab>z<esc>");
+    try expectText(&ed, "let\n  s = ''\n    a\n    b\n  '';\n  t = 2;\nin\n{\n  e = {\n    x = 1;\n  };\n}\n    z");
+    try feed(&ed, "0i <tab><esc>");
+    try expectText(&ed, "let\n  s = ''\n    a\n    b\n  '';\n  t = 2;\nin\n{\n  e = {\n    x = 1;\n  };\n}\n      z");
+}
+
+test "zig: = keeps zig fmt's layout of containers, calls and continued lines" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const text =
+        \\const S = struct {
+        \\    a: u8,
+        \\
+        \\    fn f(
+        \\        x: u8,
+        \\    ) void {
+        \\        try g(
+        \\            "a" ++
+        \\                "b",
+        \\            x,
+        \\        );
+        \\        const y = if (x)
+        \\            1
+        \\        else
+        \\            2;
+        \\        return a and
+        \\            b;
+        \\    }
+        \\};
+    ;
+    var ed = try initFile(&tmp, "a.zig", text ++ "\n");
+    defer ed.deinit();
+    try feed(&ed, "gg=G");
+    try expectText(&ed, text);
 }

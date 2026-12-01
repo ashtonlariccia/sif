@@ -88,46 +88,55 @@ pub const Indent = struct {
     unit: []const u8 = "\t",
 };
 
+/// Columns the indent `ws` (spaces and tabs) takes.
+pub fn indentCols(ws: []const u8, tab_width: usize) usize {
+    var cols: usize = 0;
+    for (ws) |ch| cols = if (ch == '\t') cols + tab_width - cols % tab_width else cols + 1;
+    return cols;
+}
+
+/// Columns one level of `ind` takes.
+pub fn unitCols(ind: Indent) usize {
+    return if (std.mem.eql(u8, ind.unit, "\t")) ind.tab_width else ind.unit.len;
+}
+
+/// Indent `cols` wide in `ind`'s style, in `buf`: tabs, then spaces for the
+/// remainder, with a tab unit; spaces with a spaces unit.
+fn indentText(buf: *[256]u8, cols: usize, ind: Indent) []const u8 {
+    const tabs = if (std.mem.eql(u8, ind.unit, "\t")) @min(cols / ind.tab_width, buf.len) else 0;
+    const spaces = @min(cols - tabs * ind.tab_width, buf.len - tabs);
+    @memset(buf[0..tabs], '\t');
+    @memset(buf[tabs..][0..spaces], ' ');
+    return buf[0 .. tabs + spaces];
+}
+
+/// Replaces line `n`'s indent with one `cols` wide.
+fn setLineIndent(b: *Buffer, n: usize, cols: usize, ind: Indent) !void {
+    const text = try b.line(n);
+    const old = std.mem.indexOfNone(u8, text, " \t") orelse text.len;
+    var buf: [256]u8 = undefined;
+    const start = b.lineStart(n);
+    try b.delete(start, start + old);
+    try b.insert(start, indentText(&buf, cols, ind));
+}
+
 /// `>` and `<` on lines `first..last`: add or remove `times` indent levels.
-/// With a tab unit, indent is rebuilt as tabs, then spaces for any
-/// remainder; with a spaces unit, as spaces. Empty lines stay empty.
-/// Returns where the cursor goes.
+/// Empty lines stay empty. Returns where the cursor goes.
 pub fn shift(b: *Buffer, first: usize, last: usize, outdent: bool, times: u32, ind: Indent) !usize {
-    const tabs_unit = std.mem.eql(u8, ind.unit, "\t");
-    const width = if (tabs_unit) ind.tab_width else ind.unit.len;
+    const step = unitCols(ind) * times;
     for (first..last + 1) |n| {
         const text = try b.line(n);
         if (text.len == 0) continue;
-        var i: usize = 0;
-        var cols: usize = 0;
-        while (i < text.len and (text[i] == ' ' or text[i] == '\t')) : (i += 1) {
-            cols = if (text[i] == '\t') cols + ind.tab_width - cols % ind.tab_width else cols + 1;
-        }
-        const step = width * times;
-        const new_cols = if (outdent) cols -| step else cols + step;
-        var indent: [256]u8 = undefined;
-        const tabs = if (tabs_unit) @min(new_cols / ind.tab_width, indent.len) else 0;
-        const spaces = @min(new_cols - tabs * ind.tab_width, indent.len - tabs);
-        @memset(indent[0..tabs], '\t');
-        @memset(indent[tabs..][0..spaces], ' ');
-        const start = b.lineStart(n);
-        try b.delete(start, start + i);
-        try b.insert(start, indent[0 .. tabs + spaces]);
+        const cols = indentCols(text[0 .. std.mem.indexOfNone(u8, text, " \t") orelse text.len], ind.tab_width);
+        try setLineIndent(b, n, if (outdent) cols -| step else cols + step, ind);
     }
     return motions.firstNonBlankOf(b, first);
 }
 
-/// `=` on lines `first..`: sets each line's indent to `levels[i]` units,
-/// leaving lines with no level alone. Returns where the cursor goes.
-pub fn setIndent(b: *Buffer, first: usize, levels: []const ?u32, unit: []const u8) !usize {
-    for (levels, first..) |level, n| {
-        const count = level orelse continue;
-        const text = try b.line(n);
-        const old = std.mem.indexOfNone(u8, text, " \t") orelse text.len;
-        const start = b.lineStart(n);
-        try b.delete(start, start + old);
-        for (0..count) |_| try b.insert(start, unit);
-    }
+/// `=` on lines `first..`: sets each line's indent to `cols[i]` columns,
+/// leaving lines with none alone. Returns where the cursor goes.
+pub fn setIndent(b: *Buffer, first: usize, cols: []const ?usize, ind: Indent) !usize {
+    for (cols, first..) |c, n| try setLineIndent(b, n, c orelse continue, ind);
     return motions.firstNonBlankOf(b, first);
 }
 

@@ -178,30 +178,37 @@ pub const Syntax = struct {
         return .{ from, @max(from, to) };
     }
 
-    /// Indent levels for lines `first..last` from the language's indent
-    /// query, null for blank lines; allocated in `arena`. Null if the tree
-    /// does not exist yet or the language has no indent query.
-    pub fn indentLevels(s: *const Syntax, buf: *Buffer, arena: Allocator, first: usize, last: usize) !?[]?u32 {
+    /// Whether a line starting at `pos` is inside the text of a string or
+    /// comment spanning lines, where indent is part of the text; a closing
+    /// delimiter at `pos` is not.
+    pub fn inStringBody(s: *const Syntax, pos: usize) bool {
+        const tree = s.tree orelse return false;
+        const p: u32 = @intCast(pos);
+        var node = c.ts_node_descendant_for_byte_range(c.ts_tree_root_node(tree), p, p + 1);
+        const parent = c.ts_node_parent(node);
+        if (!c.ts_node_is_named(node) and !c.ts_node_is_null(parent) and
+            c.ts_node_end_byte(node) == c.ts_node_end_byte(parent)) return false;
+        while (!c.ts_node_is_null(node)) : (node = c.ts_node_parent(node)) {
+            const kind = std.mem.span(c.ts_node_type(node));
+            const text = std.mem.indexOf(u8, kind, "string") != null or std.mem.indexOf(u8, kind, "comment") != null;
+            if (text and c.ts_node_start_byte(node) < p) return true;
+        }
+        return false;
+    }
+
+    /// The indent levels the language's indent query gives lines
+    /// `first..last`, measured at each line's first non-blank, or at its
+    /// start for a blank line; allocated in `arena`. Null if the tree does
+    /// not exist yet or the language has no indent query.
+    pub fn indentLevels(s: *const Syntax, buf: *Buffer, arena: Allocator, first: usize, last: usize) !?[]u32 {
         var ind = try Indenter.init(s, buf, arena, first, last) orelse return null;
-        const levels = try arena.alloc(?u32, last - first + 1);
+        const levels = try arena.alloc(u32, last - first + 1);
         for (levels, first..) |*level, n| {
             const text = try buf.line(n);
-            const col = std.mem.indexOfNone(u8, text, " \t") orelse {
-                level.* = null;
-                continue;
-            };
+            const col = std.mem.indexOfNone(u8, text, " \t") orelse 0;
             level.* = try ind.level(buf.lineStart(n) + col, n);
         }
         return levels;
-    }
-
-    /// The indent level for line `n`, which may be blank (a new line):
-    /// measured at its first non-blank, or at its start.
-    pub fn indentLevel(s: *const Syntax, buf: *Buffer, arena: Allocator, n: usize) !?u32 {
-        var ind = try Indenter.init(s, buf, arena, n, n) orelse return null;
-        const text = try buf.line(n);
-        const col = std.mem.indexOfNone(u8, text, " \t") orelse 0;
-        return try ind.level(buf.lineStart(n) + col, n);
     }
 
     /// The tree of injected text `ranges` in `lang`, parsed or kept from
