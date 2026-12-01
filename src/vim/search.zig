@@ -55,21 +55,21 @@ fn isWholeWord(line: []const u8, start: usize, len: usize) bool {
 /// the buffer. A match at `from` itself is found only after wrapping.
 pub fn find(b: *Buffer, from: usize, pat: Pattern, backward: bool) !?Match {
     if (pat.text.len == 0) return null;
-    const count = b.lineCount();
+    const lines = b.lineCount();
     const n0 = b.lineOf(from);
     const col0 = from - b.lineStart(n0);
 
     if (!backward) {
         if (nextInLine(try b.line(n0), col0 + 1, pat)) |m| return .{ .pos = b.lineStart(n0) + m, .wrapped = false };
-        for (1..count + 1) |k| {
-            const n = (n0 + k) % count;
+        for (1..lines + 1) |k| {
+            const n = (n0 + k) % lines;
             const m = nextInLine(try b.line(n), 0, pat) orelse continue;
-            return .{ .pos = b.lineStart(n) + m, .wrapped = n0 + k >= count };
+            return .{ .pos = b.lineStart(n) + m, .wrapped = n0 + k >= lines };
         }
     } else {
         if (lastInLine(try b.line(n0), col0, pat)) |m| return .{ .pos = b.lineStart(n0) + m, .wrapped = false };
-        for (1..count + 1) |k| {
-            const n = (n0 + count - k) % count;
+        for (1..lines + 1) |k| {
+            const n = (n0 + lines - k) % lines;
             const text = try b.line(n);
             const m = lastInLine(text, text.len, pat) orelse continue;
             return .{ .pos = b.lineStart(n) + m, .wrapped = k > n0 };
@@ -79,6 +79,32 @@ pub fn find(b: *Buffer, from: usize, pat: Pattern, backward: bool) !?Match {
 }
 
 pub const Word = struct { start: usize, text: []const u8 };
+
+pub const Count = struct { index: usize, total: usize };
+
+/// Appends the position of every match in the buffer, in order.
+pub fn collect(b: *Buffer, pat: Pattern, out: *std.ArrayList(usize)) !void {
+    for (0..b.lineCount()) |n| {
+        const start = b.lineStart(n);
+        const text = try b.line(n);
+        var from: usize = 0;
+        while (nextInLine(text, from, pat)) |m| {
+            try out.append(b.gpa, start + m);
+            from = m + pat.text.len;
+        }
+    }
+}
+
+/// Which of the sorted match `positions` starts at `pos`: the number of
+/// matches starting at or before it.
+pub fn countAt(positions: []const usize, pos: usize) Count {
+    const index = std.sort.upperBound(usize, positions, pos, struct {
+        fn order(a: usize, b: usize) std.math.Order {
+            return std.math.order(a, b);
+        }
+    }.order);
+    return .{ .index = index, .total = positions.len };
+}
 
 /// The keyword under or after the cursor on its line, for `*` and `#`.
 /// `text` is valid until the next `Buffer.line` call.
@@ -140,4 +166,18 @@ test "whole words" {
     try testing.expectEqualStrings("foo_1", w.text);
     try testing.expectEqual(@as(usize, 4), w.start);
     try testing.expectEqual(@as(?Word, null), try wordAt(&b, 11));
+}
+
+test "count" {
+    var b = try Buffer.initBytes(testing.allocator, "aa x aa\nfoo aaaa");
+    defer b.deinit(testing.io);
+    var positions: std.ArrayList(usize) = .empty;
+    defer positions.deinit(testing.allocator);
+    try collect(&b, .{ .text = "aa", .whole_word = false }, &positions);
+    try testing.expectEqualSlices(usize, &.{ 0, 5, 12, 14 }, positions.items);
+    try testing.expectEqual(Count{ .index = 1, .total = 4 }, countAt(positions.items, 0));
+    try testing.expectEqual(Count{ .index = 3, .total = 4 }, countAt(positions.items, 12));
+    positions.clearRetainingCapacity();
+    try collect(&b, .{ .text = "aa", .whole_word = true }, &positions);
+    try testing.expectEqualSlices(usize, &.{ 0, 5 }, positions.items);
 }

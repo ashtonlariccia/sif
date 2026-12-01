@@ -18,7 +18,7 @@ pub const Cursor = struct {
     want: usize,
 };
 
-pub const Op = enum { delete, change, yank };
+pub const Op = enum { delete, change, yank, indent, outdent, lower, upper, toggle_case };
 
 pub const Args = struct {
     count: u32 = 1,
@@ -36,6 +36,8 @@ pub const Entry = struct {
     func: Motion,
     /// What the motion does to `Cursor.want`.
     want: enum { reset, keep, eol } = .reset,
+    /// Moving with it records a jump, for <C-o>.
+    jump: bool = false,
 };
 
 pub const table = [_]Entry{
@@ -55,8 +57,11 @@ pub const table = [_]Entry{
     .{ .keys = "^", .func = firstNonBlank },
     .{ .keys = "$", .func = lineEnd, .want = .eol },
     .{ .keys = "g_", .func = lastNonBlank },
-    .{ .keys = "gg", .func = gotoFirst },
-    .{ .keys = "G", .func = gotoLast },
+    .{ .keys = "gg", .func = gotoFirst, .jump = true },
+    .{ .keys = "G", .func = gotoLast, .jump = true },
+    .{ .keys = "{", .func = paragraphBackward, .jump = true },
+    .{ .keys = "}", .func = paragraphForward, .jump = true },
+    .{ .keys = "%", .func = matchOrPercent, .jump = true },
 };
 
 fn charwise(start: usize, end: usize, inclusive: bool) Range {
@@ -158,33 +163,33 @@ fn gotoLast(b: *Buffer, cur: Cursor, args: Args) Error!?Range {
 
 /// A cursor that steps like vim's inc() and dec(): through each character
 /// of a line, then onto the end of the line (vim's NUL), then to the next line.
-const Walker = struct {
+pub const Walker = struct {
     b: *Buffer,
     lnum: usize,
     col: usize,
     text: []const u8,
     big: bool,
 
-    fn init(b: *Buffer, start: usize, big: bool) Error!Walker {
+    pub fn init(b: *Buffer, start: usize, big: bool) Error!Walker {
         const n = b.lineOf(start);
         return .{ .b = b, .lnum = n, .col = start - b.lineStart(n), .text = try b.line(n), .big = big };
     }
 
-    fn pos(w: *const Walker) usize {
+    pub fn pos(w: *const Walker) usize {
         return w.b.lineStart(w.lnum) + w.col;
     }
 
-    fn lastLine(w: *const Walker) bool {
+    pub fn lastLine(w: *const Walker) bool {
         return w.lnum + 1 == w.b.lineCount();
     }
 
-    fn lineEmpty(w: *const Walker) bool {
+    pub fn lineEmpty(w: *const Walker) bool {
         return w.text.len == 0;
     }
 
-    const Inc = enum { moved, onto_eol, next_line, at_end };
+    pub const Inc = enum { moved, onto_eol, next_line, at_end };
 
-    fn inc(w: *Walker) Error!Inc {
+    pub fn inc(w: *Walker) Error!Inc {
         if (w.col < w.text.len) {
             w.col += grapheme.next(w.text, w.col);
             return if (w.col < w.text.len) .moved else .onto_eol;
@@ -197,7 +202,7 @@ const Walker = struct {
     }
 
     /// Returns false at the start of the buffer.
-    fn dec(w: *Walker) Error!bool {
+    pub fn dec(w: *Walker) Error!bool {
         if (w.col > 0) {
             w.col = grapheme.prev(w.text, w.col);
             return true;
@@ -210,7 +215,7 @@ const Walker = struct {
     }
 
     /// Character class: 0 blank, 1 punctuation, 2 word.
-    fn cls(w: *const Walker) u2 {
+    pub fn cls(w: *const Walker) u2 {
         if (w.col >= w.text.len) return 0;
         const c = grapheme.decode(w.text[w.col..]).cp orelse return if (w.big) 1 else 2;
         if (c == ' ' or c == '\t' or c == 0xa0) return 0;
@@ -218,7 +223,7 @@ const Walker = struct {
         return if (isWordChar(c)) 2 else 1;
     }
 
-    fn skipChars(w: *Walker, class: u2, forward: bool) Error!bool {
+    pub fn skipChars(w: *Walker, class: u2, forward: bool) Error!bool {
         while (w.cls() == class) {
             const more = if (forward) try w.inc() != .at_end else try w.dec();
             if (!more) return true;
@@ -240,7 +245,7 @@ fn movedOn(i: Walker.Inc) bool {
 }
 
 /// vim's fwd_word(). With `eol`, the last word stops at the end of its line.
-fn fwdWord(w: *Walker, count: u32, eol: bool) Error!bool {
+pub fn fwdWord(w: *Walker, count: u32, eol: bool) Error!bool {
     var left_count = count;
     while (left_count > 0) {
         left_count -= 1;
@@ -281,9 +286,10 @@ fn bckWord(w: *Walker, count: u32) Error!bool {
     return true;
 }
 
-/// vim's end_word() with empty == false. With `stop`, a cursor already at the
-/// end of a word stays there (`cw` on the last character of a word).
-fn endWord(w: *Walker, count: u32, stop_first: bool) Error!bool {
+/// vim's end_word(). With `stop`, a cursor already at the end of a word
+/// stays there (`cw` on the last character of a word). With `empty`, an
+/// empty line counts as a word.
+pub fn endWord(w: *Walker, count: u32, stop_first: bool, empty: bool) Error!bool {
     var stop = stop_first;
     for (0..count) |_| {
         defer stop = false;
@@ -292,9 +298,11 @@ fn endWord(w: *Walker, count: u32, stop_first: bool) Error!bool {
         if (w.cls() == sclass and sclass != 0) {
             if (try w.skipChars(sclass, true)) return false;
         } else if (!stop or sclass == 0) {
-            while (w.cls() == 0) {
+            const at_empty = while (w.cls() == 0) {
+                if (w.col == 0 and w.lineEmpty() and empty) break true;
                 if (try w.inc() == .at_end) return false;
-            }
+            } else false;
+            if (at_empty) continue;
             if (try w.skipChars(w.cls(), true)) return false;
         }
         _ = try w.dec();
@@ -335,7 +343,7 @@ fn wordForward(comptime big: bool) Motion {
             var w = try Walker.init(b, cur.pos, big);
             // vim: `cw` on a non-blank changes to the end of the word, like `ce`.
             if (args.op == .change and w.col < w.text.len and w.cls() != 0) {
-                return finish(cur, &w, try endWord(&w, args.count, true), args, true, false);
+                return finish(cur, &w, try endWord(&w, args.count, true, false), args, true, false);
             }
             return finish(cur, &w, try fwdWord(&w, args.count, args.op != null), args, false, false);
         }
@@ -355,7 +363,7 @@ fn wordEnd(comptime big: bool) Motion {
     return struct {
         fn f(b: *Buffer, cur: Cursor, args: Args) Error!?Range {
             var w = try Walker.init(b, cur.pos, big);
-            return finish(cur, &w, try endWord(&w, args.count, false), args, true, false);
+            return finish(cur, &w, try endWord(&w, args.count, false, false), args, true, false);
         }
     }.f;
 }
@@ -367,6 +375,130 @@ fn wordEndBackward(comptime big: bool) Motion {
             return finish(cur, &w, try bckendWord(&w, args.count), args, true, true);
         }
     }.f;
+}
+
+/// vim's findpar(): `{` and `}` stop at empty lines. Lines holding only
+/// blanks are not paragraph boundaries.
+fn paragraph(b: *Buffer, cur: Cursor, args: Args, forward: bool) Error!?Range {
+    const last = b.lineCount() - 1;
+    var n = b.lineOf(cur.pos);
+    var left_count = args.count;
+    while (left_count > 0) {
+        left_count -= 1;
+        var did_skip = false;
+        var first = true;
+        while (true) : (first = false) {
+            const empty = b.lineStart(n) == b.lineEnd(n);
+            if (!empty) did_skip = true;
+            if (!first and did_skip and empty) break;
+            if ((forward and n == last) or (!forward and n == 0)) {
+                if (left_count > 0) return null;
+                break;
+            }
+            n = if (forward) n + 1 else n - 1;
+        }
+    }
+    // At the end of the buffer `}` goes to the last character, inclusively.
+    if (forward and n == last and b.lineEnd(n) > b.lineStart(n)) {
+        const text = try b.line(n);
+        return charwise(cur.pos, b.lineStart(n) + grapheme.prev(text, text.len), true);
+    }
+    return charwise(cur.pos, b.lineStart(n), false);
+}
+
+fn paragraphForward(b: *Buffer, cur: Cursor, args: Args) Error!?Range {
+    return paragraph(b, cur, args, true);
+}
+
+fn paragraphBackward(b: *Buffer, cur: Cursor, args: Args) Error!?Range {
+    return paragraph(b, cur, args, false);
+}
+
+/// `%` jumps to the bracket matching the one at or after the cursor; with a
+/// count, `N%` goes to N percent of the way through the buffer.
+fn matchOrPercent(b: *Buffer, cur: Cursor, args: Args) Error!?Range {
+    if (args.has_count) {
+        if (args.count > 100) return null;
+        const n = (args.count * b.lineCount() + 99) / 100;
+        return linewise(cur.pos, try firstNonBlankOf(b, n -| 1));
+    }
+    const line_no = b.lineOf(cur.pos);
+    const start = b.lineStart(line_no);
+    const text = try b.line(line_no);
+    var i = cur.pos - start;
+    while (i < text.len and pairOf(text[i]) == null) i += 1;
+    if (i == text.len) return null;
+    const pos = matchBracket(b, start + i, 0, b.len()) orelse return null;
+    return charwise(cur.pos, pos, true);
+}
+
+fn pairOf(c: u8) ?*const [2]u8 {
+    return switch (c) {
+        '(', ')' => "()",
+        '[', ']' => "[]",
+        '{', '}' => "{}",
+        else => null,
+    };
+}
+
+/// The bracket matching the one at `pos`, looking no further than `lo..hi`.
+/// Null if `pos` is not on a bracket or the match is outside that range.
+pub fn matchBracket(b: *const Buffer, pos: usize, lo: usize, hi: usize) ?usize {
+    const c0 = b.table.byteAt(pos);
+    const pair = pairOf(c0) orelse return null;
+    const forward = c0 == pair[0];
+    const same = c0;
+    const other = if (forward) pair[1] else pair[0];
+    var depth: usize = 0;
+    var p = pos;
+    while (true) {
+        if (forward) {
+            p += 1;
+            if (p >= hi) return null;
+        } else {
+            if (p <= lo) return null;
+            p -= 1;
+        }
+        const c = b.table.byteAt(p);
+        if (c == same) {
+            depth += 1;
+        } else if (c == other) {
+            if (depth == 0) return p;
+            depth -= 1;
+        }
+    }
+}
+
+pub const FindKind = enum { f, F, t, T };
+
+/// `f F t T`. With `repeat` (`;` and `,`), a `t` or `T` that would not move
+/// because the character is adjacent looks one further, like vim.
+pub fn findChar(b: *Buffer, cur: Cursor, count: u32, kind: FindKind, ch: u21, repeat: bool) Error!?Range {
+    const n = b.lineOf(cur.pos);
+    const start = b.lineStart(n);
+    const text = try b.line(n);
+    const forward = kind == .f or kind == .t;
+    const till = kind == .t or kind == .T;
+    var col = cur.pos - start;
+    var left_count = count;
+    var first = true;
+    while (left_count > 0) : (first = false) {
+        if (forward) {
+            if (col >= text.len) return null;
+            col += grapheme.next(text, col);
+            if (col >= text.len) return null;
+        } else {
+            if (col == 0) return null;
+            col = grapheme.prev(text, col);
+        }
+        if (grapheme.decode(text[col..]).cp == ch) {
+            // `;` after `tx` with x next to the cursor skips that x.
+            if (repeat and till and first) continue;
+            left_count -= 1;
+        }
+    }
+    if (till) col = if (forward) grapheme.prev(text, col) else col + grapheme.next(text, col);
+    return charwise(cur.pos, start + col, forward);
 }
 
 pub fn find(keys: []const u8) ?*const Entry {
@@ -495,4 +627,62 @@ test "cw changes to the end of the word" {
     try expectMotion("fo|o bar", "w", .{ .op = .change }, "fo|o bar");
     try expectMotion("|foo bar baz", "w", .{ .op = .change, .count = 2 }, "foo ba|r baz");
     try expectMotion("foo| bar", "w", .{ .op = .change }, "foo |bar");
+}
+
+test "{ }" {
+    try expectMotion("|a\nb\n\nc\n\nd", "}", .{}, "a\nb\n|\nc\n\nd");
+    try expectMotion("|a\nb\n\nc\n\nd", "}", .{ .count = 2 }, "a\nb\n\nc\n|\nd");
+    try expectMotion("a\n\n|b\nc", "}", .{}, "a\n\nb\n|c");
+    try expectMotion("a\n  \nb\n|\nc", "{", .{}, "|a\n  \nb\n\nc");
+    try expectMotion("a\n\nb\n|c", "{", .{}, "a\n|\nb\nc");
+    try expectMotion("a\n\n|b", "}", .{ .count = 2 }, null);
+}
+
+test "% and N%" {
+    try expectMotion("|f(a[1]) x", "%", .{}, "f(a[1]|) x");
+    try expectMotion("f(a[1]|) x", "%", .{}, "f|(a[1]) x");
+    try expectMotion("x {\n  |}", "%", .{}, "x |{\n  }");
+    try expectMotion("|nothing", "%", .{}, null);
+    try expectMotion("|a\nb\nc\nd", "%", .{ .count = 50, .has_count = true }, "a\n|b\nc\nd");
+    try expectMotion("|a\nb\nc\nd", "%", .{ .count = 101, .has_count = true }, null);
+}
+
+fn expectFind(before: []const u8, count: u32, kind: FindKind, ch: u21, repeat: bool, after: ?[]const u8) !void {
+    const pos = std.mem.indexOfScalar(u8, before, '|').?;
+    var text_buf: [256]u8 = undefined;
+    const text = text_buf[0 .. before.len - 1];
+    @memcpy(text[0..pos], before[0..pos]);
+    @memcpy(text[pos..], before[pos + 1 ..]);
+    var b = try Buffer.initBytes(testing.allocator, text);
+    defer b.deinit(testing.io);
+    const r = try findChar(&b, .{ .pos = pos, .want = 0 }, count, kind, ch, repeat);
+    if (after) |a| {
+        try testing.expectEqual(std.mem.indexOfScalar(u8, a, '|').?, r.?.end);
+    } else {
+        try testing.expectEqual(@as(?Range, null), r);
+    }
+}
+
+test "f F t T" {
+    try expectFind("|a,b,c", 1, .f, ',', false, "a|,b,c");
+    try expectFind("|a,b,c", 2, .f, ',', false, "a,b|,c");
+    try expectFind("|a,b,c", 3, .f, ',', false, null);
+    try expectFind("|a,b,c", 1, .t, ',', false, "|a,b,c");
+    try expectFind("|a,b,c", 2, .t, ',', false, "a,|b,c");
+    try expectFind("a,b,|c", 1, .F, ',', false, "a,b|,c");
+    try expectFind("a,b,|c", 1, .T, 'a', false, "a|,b,c");
+    try expectFind("|aé,é", 2, .f, 'é', false, "aé,|é");
+    // `;` after `t,` with the ',' next to the cursor looks one further.
+    try expectFind("|a,b,c", 1, .t, ',', true, "a,|b,c");
+    try expectFind("a,b|,c", 1, .T, ',', true, "a,|b,c");
+}
+
+test "matchBracket stays inside its limits" {
+    var b = try Buffer.initBytes(testing.allocator, "(a [b] c)");
+    defer b.deinit(testing.io);
+    try testing.expectEqual(@as(?usize, 8), matchBracket(&b, 0, 0, b.len()));
+    try testing.expectEqual(@as(?usize, 3), matchBracket(&b, 5, 0, b.len()));
+    try testing.expectEqual(@as(?usize, null), matchBracket(&b, 0, 0, 8));
+    try testing.expectEqual(@as(?usize, null), matchBracket(&b, 8, 1, b.len()));
+    try testing.expectEqual(@as(?usize, null), matchBracket(&b, 1, 0, b.len()));
 }

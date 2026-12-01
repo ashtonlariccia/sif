@@ -39,5 +39,8 @@ test {
     _ = @import("vim/operators.zig");
     _ = @import("vim/command_line.zig");
     _ = @import("vim/search.zig");
+    _ = @import("buffer/case.zig");
+    _ = @import("buffer/marks.zig");
+    _ = @import("vim/textobjects.zig");
     _ = @import("editor.zig");
 }

@@ -34,6 +34,7 @@ runtime/
 - A **line-start index** is cached and updated incrementally on edit.
 - The file's final newline is not stored in the piece table; the buffer keeps it as a flag (vim's `eol`), so a file with and without one round-trips unchanged. `:w` writes a temporary file next to the target and renames it over it, following symlinks.
 - **Undo** saves a copy of the piece list per undo step (one insert-mode session = one step, like vim). Redo is a second stack. The add buffer is never compacted while the file is open. Undoing restores the piece list and rebuilds the line index from it (about 1 ms per MB). Each state has an id; `[+]` compares it with the id that was last saved.
+- **Marks** (`a`–`z`), the jumplist and the `gi` position are byte offsets kept by the buffer and shifted on every insert and delete. Undo does not restore them; it only keeps them inside the text.
 - "No clutter": a document owns exactly two text stores (the mmap and the add buffer) plus its piece list. Closing the document frees all three. Nothing is ever written to disk except on `:w`. No swap files in v1.
 - **Positions are byte offsets** into the UTF-8 document. Cursor movement steps by grapheme cluster. Screen columns come from a precomputed display-width table (East Asian wide characters, zero-width combining marks, emoji). Grapheme and width tables are generated from the Unicode Character Database by `zig build gen-unicode` (`tools/gen_unicode.zig`) and checked in. Invalid UTF-8 is shown as `�`, and the original bytes are kept and saved unchanged.
 - Tree-sitter reads the document through `TSInput.read`, a callback over the pieces, so the text is never flattened into one string.
@@ -101,6 +102,6 @@ The main thread sends work to a worker as a message, never as a shared pointer. 
 | M4 | Tree-sitter: highlighting, ts text objects, auto-pairs, `nix build` installs grammars | Highlighting on all curated langs; jump latency unchanged |
 | M5 | Space+f picker with preview | Picker results < 50 ms on a 10k-file repo |
 | M6 | LSP: diagnostics, completion menu, goto-def, hover | Works with zls and rust-analyzer |
-| M7 | Config system + themes (design TBD with Ashton) | — |
+| M7 | Config system + themes (design TBD with Ashton), including per-file-type indentation (tabs or spaces, width) for `> <`, which until then indent with one tab | — |
 
 Each milestone ends with the performance numbers from CLAUDE.md and at most three suggested Helix features.

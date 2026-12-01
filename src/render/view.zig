@@ -9,19 +9,28 @@ const Style = grid_mod.Style;
 const Color = grid_mod.Color;
 const grapheme = @import("../buffer/grapheme.zig");
 const search = @import("../vim/search.zig");
+const motions = @import("../vim/motions.zig");
 const defaults = @import("../defaults.zig");
 const theme = defaults.theme;
 const tab_width = defaults.tab_width;
 
-pub const Cursor = struct { x: u16, y: u16, bar: bool };
+pub const Shape = enum { block, bar, underline };
+
+pub const Cursor = struct { x: u16, y: u16, shape: Shape };
 
 pub fn draw(ed: *Editor, g: *Grid) !Cursor {
     const b = &ed.buf;
     const count = b.lineCount();
     const gutter: u16 = @intCast(@max(3, std.math.log10_int(count) + 1) + 1);
-    if (g.height < 3 or g.width <= gutter + 1) return .{ .x = 0, .y = 0, .bar = false };
+    if (g.height < 3 or g.width <= gutter + 1) return .{ .x = 0, .y = 0, .shape = .block };
     const text_h = g.height - 2;
     const text_w = g.width - gutter;
+    ed.view_height = text_h;
+    const visual = ed.mode == .visual or (ed.prompt != null and ed.prompt.?.visual);
+    const sel: ?Span = if (visual) blk: {
+        const r = try ed.selection();
+        break :blk .{ .start = r.start, .end = r.end };
+    } else null;
 
     const cur_line = b.lineOf(ed.cursor.pos);
     const cur_text = try b.line(cur_line);
@@ -32,7 +41,7 @@ pub fn draw(ed: *Editor, g: *Grid) !Cursor {
         const n = grapheme.next(cur_text, cur_byte);
         cur_w = grapheme.width(cur_text[cur_byte..][0..n], cur_col, tab_width);
         // Like vim, the normal-mode cursor sits on the last column of a tab.
-        if (ed.mode != .insert and cur_text[cur_byte] == '\t') {
+        if (ed.mode != .insert and ed.mode != .replace and cur_text[cur_byte] == '\t') {
             cur_col += cur_w - 1;
             cur_w = 1;
         }
@@ -42,6 +51,13 @@ pub fn draw(ed: *Editor, g: *Grid) !Cursor {
     if (cur_line >= ed.top + text_h) ed.top = cur_line + 1 - text_h;
     if (cur_col < ed.left) ed.left = cur_col;
     if (cur_col + cur_w > ed.left + text_w) ed.left = cur_col + cur_w - text_w;
+
+    // The bracket matching the one under the cursor, if it is on screen.
+    const on_char = ed.cursor.pos < b.lineEnd(cur_line);
+    const bracket = if (on_char and ed.mode != .insert and ed.mode != .replace)
+        motions.matchBracket(b, ed.cursor.pos, b.lineStart(@min(ed.top, count - 1)), b.lineEnd(@min(ed.top + text_h - 1, count - 1)))
+    else
+        null;
 
     for (0..text_h) |row| {
         const n = ed.top + row;
@@ -54,7 +70,7 @@ pub fn draw(ed: *Editor, g: *Grid) !Cursor {
         const style: Style = .{ .fg = if (n == cur_line) theme.gutter_current else theme.gutter };
         _ = try g.print(gutter - 1 - @as(u16, @intCast(s.len)), y, gutter - 1, s, style);
         const bg = if (n == cur_line) theme.cursor_line else theme.background;
-        try drawLine(g, try b.line(n), gutter, y, ed.left, text_w, bg, ed.highlightPattern());
+        try drawLine(g, try b.line(n), gutter, y, ed.left, text_w, bg, ed.highlightPattern(), b.lineStart(n), sel, bracket);
     }
 
     try drawStatus(ed, g, text_h, cur_line, cur_col);
@@ -64,7 +80,7 @@ pub fn draw(ed: *Editor, g: *Grid) !Cursor {
         const prefix = if (ed.mode == .command) ":" else if (ed.prompt.?.backward) "?" else "/";
         _ = try g.print(0, bottom, g.width, prefix, .{});
         const end = try g.print(1, bottom, g.width, ed.cmdline.items, .{});
-        return .{ .x = @min(end, g.width - 1), .y = bottom, .bar = true };
+        return .{ .x = @min(end, g.width - 1), .y = bottom, .shape = .bar };
     }
     const msg_style: Style = .{ .fg = if (ed.message_is_error) theme.err else theme.text };
     _ = try g.print(0, bottom, g.width, ed.message.items, msg_style);
@@ -72,13 +88,22 @@ pub fn draw(ed: *Editor, g: *Grid) !Cursor {
     return .{
         .x = gutter + @as(u16, @intCast(cur_col - ed.left)),
         .y = @intCast(cur_line - ed.top),
-        .bar = ed.mode == .insert,
+        .shape = switch (ed.mode) {
+            .insert => .bar,
+            .replace => .underline,
+            else => .block,
+        },
     };
 }
 
-/// Draws one line of text. `bg` is the line's background; matches of `pat`
-/// get the search background.
-fn drawLine(g: *Grid, text: []const u8, x0: u16, y: u16, left: usize, width: usize, bg: Color, pat: ?search.Pattern) !void {
+/// Byte offsets `start..end` in the buffer.
+const Span = struct { start: usize, end: usize };
+
+/// Draws one line of text, which starts at byte `line_start`. `bg` is the
+/// line's background; matches of `pat` get the search background, the
+/// visual selection `sel` the selection background, and the byte at
+/// `bracket` is drawn bold and underlined.
+fn drawLine(g: *Grid, text: []const u8, x0: u16, y: u16, left: usize, width: usize, bg: Color, pat: ?search.Pattern, line_start: usize, sel: ?Span, bracket: ?usize) !void {
     const right = left + width;
     g.fill(x0, x0 + @as(u16, @intCast(width)), y, .{ .bg = bg });
     var match: ?usize = if (pat) |p| search.nextInLine(text, 0, p) else null;
@@ -96,7 +121,11 @@ fn drawLine(g: *Grid, text: []const u8, x0: u16, y: u16, left: usize, width: usi
             match = search.nextInLine(text, m + pat.?.text.len, pat.?);
         }
         const in_match = if (match) |m| at >= m else false;
-        const style: Style = .{ .bg = if (in_match) theme.search else bg };
+        const in_sel = if (sel) |s| line_start + at >= s.start and line_start + at < s.end else false;
+        const style: Style = .{
+            .bg = if (in_sel) theme.selection else if (in_match) theme.search else bg,
+            .attrs = if (bracket == line_start + at) .{ .bold = true, .underline = true } else .{},
+        };
         const special: Style = .{ .fg = theme.special, .bg = style.bg };
         if (col + w <= left) continue;
         const x: u16 = @intCast(x0 + @max(col, left) - left);
@@ -116,6 +145,13 @@ fn drawLine(g: *Grid, text: []const u8, x0: u16, y: u16, left: usize, width: usi
             .replacement => try g.set(x, y, "\u{fffd}", false, special),
         }
     }
+    // A selected line break shows as one selected cell after the text.
+    if (sel) |s| {
+        const nl = line_start + text.len;
+        if (nl >= s.start and nl < s.end and col >= left and col < right) {
+            g.fill(@intCast(x0 + col - left), @intCast(x0 + col - left + 1), y, .{ .bg = theme.selection });
+        }
+    }
 }
 
 fn drawStatus(ed: *Editor, g: *Grid, y: u16, cur_line: usize, cur_col: usize) !void {
@@ -123,14 +159,28 @@ fn drawStatus(ed: *Editor, g: *Grid, y: u16, cur_line: usize, cur_col: usize) !v
     g.fill(0, g.width, y, bar);
     const mode: Style = .{
         .fg = theme.mode_fg,
-        .bg = if (ed.mode == .insert) theme.mode_insert else theme.mode_normal,
+        .bg = switch (ed.mode) {
+            .insert => theme.mode_insert,
+            .replace => theme.mode_replace,
+            .visual => theme.mode_visual,
+            else => theme.mode_normal,
+        },
         .attrs = .{ .bold = true },
     };
-    var pos_buf: [48]u8 = undefined;
-    const pos = std.fmt.bufPrint(&pos_buf, " {d}:{d} ", .{ cur_line + 1, cur_col + 1 }) catch unreachable;
+    var pos_buf: [96]u8 = undefined;
+    const pos = if (ed.searchCount()) |c|
+        std.fmt.bufPrint(&pos_buf, " [{d}/{d}]  {d}:{d} ", .{ c.index, c.total, cur_line + 1, cur_col + 1 }) catch unreachable
+    else
+        std.fmt.bufPrint(&pos_buf, " {d}:{d} ", .{ cur_line + 1, cur_col + 1 }) catch unreachable;
     const pos_x = g.width -| @as(u16, @intCast(pos.len));
 
-    var x = try g.print(0, y, pos_x, if (ed.mode == .insert) " INS " else " NOR ", mode);
+    const name = switch (ed.mode) {
+        .insert => " INS ",
+        .replace => " REP ",
+        .visual => if (ed.visual_linewise) " VLN " else " VIS ",
+        else => " NOR ",
+    };
+    var x = try g.print(0, y, pos_x, name, mode);
     x = try g.print(@min(x + 1, pos_x), y, pos_x, ed.buf.path orelse "[scratch]", bar);
     if (ed.buf.isModified()) _ = try g.print(x, y, pos_x, " [+]", bar);
     _ = try g.print(pos_x, y, g.width, pos, bar);
@@ -167,7 +217,7 @@ test "draws gutter, text, statusline and scrolls to the cursor" {
     try testing.expectEqualStrings("  1     tab", rowText(&g, 1, &row));
     try testing.expectEqualStrings("  2 界x", rowText(&g, 2, &row));
     try testing.expectEqualStrings(" NOR  [scratch] 1:1", rowText(&g, 3, &row));
-    try testing.expectEqual(Cursor{ .x = 4, .y = 0, .bar = false }, cur);
+    try testing.expectEqual(Cursor{ .x = 4, .y = 0, .shape = .block }, cur);
 
     ed.cursor.pos = ed.buf.lineStart(4) + 2;
     g.clear();
@@ -176,13 +226,13 @@ test "draws gutter, text, statusline and scrolls to the cursor" {
     try testing.expectEqualStrings("  2 界x", rowText(&g, 0, &row));
     try testing.expectEqualStrings("  1 ^A", rowText(&g, 1, &row));
     try testing.expectEqualStrings("  5 five", rowText(&g, 2, &row));
-    try testing.expectEqual(Cursor{ .x = 6, .y = 2, .bar = false }, cur);
+    try testing.expectEqual(Cursor{ .x = 6, .y = 2, .shape = .block }, cur);
 
     // Normal-mode cursor on a tab sits on its last column.
     ed.cursor.pos = ed.buf.lineStart(1);
     g.clear();
     cur = try draw(&ed, &g);
-    try testing.expectEqual(Cursor{ .x = 7, .y = 0, .bar = false }, cur);
+    try testing.expectEqual(Cursor{ .x = 7, .y = 0, .shape = .block }, cur);
 }
 
 test "scrolls horizontally" {
@@ -199,5 +249,24 @@ test "scrolls horizontally" {
     const cur = try draw(&ed, &g);
     try testing.expectEqual(@as(usize, 13), ed.left);
     try testing.expectEqualStrings("  1 nopqrstu", rowText(&g, 0, &row));
-    try testing.expectEqual(Cursor{ .x = 11, .y = 0, .bar = false }, cur);
+    try testing.expectEqual(Cursor{ .x = 11, .y = 0, .shape = .block }, cur);
+}
+
+test "matching bracket is drawn bold and underlined" {
+    var ed: Editor = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .buf = try Buffer.initBytes(testing.allocator, "f(a)\n}"),
+    };
+    defer ed.deinit();
+    var g = try Grid.init(testing.allocator, 20, 5);
+    defer g.deinit();
+    ed.cursor.pos = 1;
+    _ = try draw(&ed, &g);
+    try testing.expect(g.at(4 + 3, 0).style.attrs.underline);
+    try testing.expect(!g.at(4 + 1, 0).style.attrs.underline);
+    ed.cursor.pos = 5;
+    g.clear();
+    _ = try draw(&ed, &g);
+    for (g.cells) |c| try testing.expect(!c.style.attrs.underline);
 }

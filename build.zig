@@ -49,6 +49,7 @@ pub fn build(b: *std.Build) void {
         for ([_][2][]const u8{
             .{ "tables", "src/buffer/unicode_tables.zig" },
             .{ "tests", "src/buffer/grapheme_test_data.zig" },
+            .{ "case", "src/buffer/case_tables.zig" },
         }) |job| {
             const run = b.addRunArtifact(gen);
             run.addArgs(&.{ ucd, job[0] });

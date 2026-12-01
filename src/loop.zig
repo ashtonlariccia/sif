@@ -40,7 +40,12 @@ pub fn run(gpa: Allocator, term: *const tty.Tty, ed: *Editor) !void {
             const w = &out.writer;
             try w.writeAll(sync_begin);
             try diff(w, &prev, &next, full);
-            try w.print("\x1b[{d};{d}H\x1b[{c} q", .{ cursor.y + 1, cursor.x + 1, @as(u8, if (cursor.bar) '6' else '2') });
+            const shape: u8 = switch (cursor.shape) {
+                .block => '2',
+                .bar => '6',
+                .underline => '4',
+            };
+            try w.print("\x1b[{d};{d}H\x1b[{c} q", .{ cursor.y + 1, cursor.x + 1, shape });
             try w.writeAll(sync_end);
             try tty.write(out.written());
             std.mem.swap(Grid, &prev, &next);

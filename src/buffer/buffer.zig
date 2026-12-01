@@ -4,6 +4,7 @@ const Io = std.Io;
 const PieceTable = @import("piece_table.zig").PieceTable;
 const Lines = @import("lines.zig").Lines;
 const undo = @import("undo.zig");
+const Marks = @import("marks.zig").Marks;
 
 /// One open document. Owns the file mapping, the piece table and the line index.
 pub const Buffer = struct {
@@ -19,6 +20,7 @@ pub const Buffer = struct {
     empty: bool,
     scratch: std.ArrayList(u8) = .empty,
     history: undo.History = .{},
+    marks: Marks = .{},
     /// The current undo step already has its snapshot.
     step_saved: bool = false,
     step_cursor: usize = 0,
@@ -89,6 +91,7 @@ pub const Buffer = struct {
         b.lines.deinit(b.gpa);
         b.scratch.deinit(b.gpa);
         b.history.deinit(b.gpa);
+        b.marks.deinit(b.gpa);
         if (b.map) |*m| {
             const file = m.file;
             m.destroy(io);
@@ -211,6 +214,7 @@ pub const Buffer = struct {
         b.empty = s.empty;
         b.id = s.id;
         try b.lines.rebuild(b.gpa, &b.table);
+        b.marks.clamp(b.table.len);
         b.step_saved = false;
         return s.cursor;
     }
@@ -227,6 +231,7 @@ pub const Buffer = struct {
         try b.beforeEdit();
         try b.table.insert(b.gpa, pos, text);
         try b.lines.inserted(b.gpa, pos, text);
+        b.marks.inserted(pos, text.len);
         b.empty = false;
     }
 
@@ -234,6 +239,7 @@ pub const Buffer = struct {
         try b.beforeEdit();
         try b.table.delete(b.gpa, start, end);
         b.lines.deleted(start, end);
+        b.marks.deleted(start, end);
     }
 
     /// Deletes every line.

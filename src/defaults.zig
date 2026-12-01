@@ -15,6 +15,9 @@ pub const theme = struct {
     pub const mode_fg: Color = .{ .rgb = 0x1e2127 };
     pub const mode_normal: Color = .{ .rgb = 0x61afef };
     pub const mode_insert: Color = .{ .rgb = 0x98c379 };
+    pub const mode_visual: Color = .{ .rgb = 0xc678dd };
+    pub const mode_replace: Color = .{ .rgb = 0xe06c75 };
+    pub const selection: Color = .{ .rgb = 0x2f4a6d };
     pub const special: Color = .{ .rgb = 0x5c6370 };
     pub const err: Color = .{ .rgb = 0xe06c75 };
 };

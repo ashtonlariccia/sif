@@ -2,6 +2,8 @@ const std = @import("std");
 const Buffer = @import("../buffer/buffer.zig").Buffer;
 const grapheme = @import("../buffer/grapheme.zig");
 const motions = @import("motions.zig");
+const case = @import("../buffer/case.zig");
+const tab_width = @import("../defaults.zig").tab_width;
 const Range = motions.Range;
 
 /// The bytes an operator acts on. A linewise region runs from the start of
@@ -78,6 +80,121 @@ pub fn delete(b: *Buffer, reg: Region) !usize {
 pub fn change(b: *Buffer, reg: Region) !usize {
     try b.delete(reg.start, reg.end);
     return reg.start;
+}
+
+/// `>` and `<` on lines `first..last`: add or remove `times` indent levels.
+/// Indent is rebuilt as tabs, then spaces for any remainder. Empty lines
+/// stay empty. Returns where the cursor goes.
+pub fn shift(b: *Buffer, first: usize, last: usize, outdent: bool, times: u32) !usize {
+    for (first..last + 1) |n| {
+        const text = try b.line(n);
+        if (text.len == 0) continue;
+        var i: usize = 0;
+        var cols: usize = 0;
+        while (i < text.len and (text[i] == ' ' or text[i] == '\t')) : (i += 1) {
+            cols = if (text[i] == '\t') cols + tab_width - cols % tab_width else cols + 1;
+        }
+        const step = tab_width * times;
+        const new_cols = if (outdent) cols -| step else cols + step;
+        var indent: [256]u8 = undefined;
+        const tabs = @min(new_cols / tab_width, indent.len);
+        const spaces = @min(new_cols % tab_width, indent.len - tabs);
+        @memset(indent[0..tabs], '\t');
+        @memset(indent[tabs..][0..spaces], ' ');
+        const start = b.lineStart(n);
+        try b.delete(start, start + i);
+        try b.insert(start, indent[0 .. tabs + spaces]);
+    }
+    return motions.firstNonBlankOf(b, first);
+}
+
+/// `gu gU g~` and `~`: maps the case of every character in `reg`. Returns
+/// where the region now ends; a few characters change length.
+pub fn changeCase(b: *Buffer, reg: Region, mode: case.Mode) !usize {
+    var old: std.ArrayList(u8) = .empty;
+    defer old.deinit(b.gpa);
+    try old.appendSlice(b.gpa, try b.table.slice(b.gpa, reg.start, reg.end, &b.scratch));
+    var new: std.ArrayList(u8) = .empty;
+    defer new.deinit(b.gpa);
+    try case.convert(b.gpa, &new, old.items, mode);
+    if (std.mem.eql(u8, old.items, new.items)) return reg.end;
+    try b.delete(reg.start, reg.end);
+    try b.insert(reg.start, new.items);
+    return reg.start + new.items.len;
+}
+
+/// `J` (with `spaces`) and `gJ`: joins `count` lines starting at `first`
+/// (at least two). `J` drops the next line's indent and puts one space
+/// between, unless the line is empty, already ends in white space, or the
+/// next line starts with ')'. Returns where the cursor goes, or null when
+/// there is no line to join.
+pub fn join(b: *Buffer, first: usize, count: u32, spaces: bool) !?usize {
+    if (first + 1 >= b.lineCount()) return null;
+    const joins = @min(@max(count, 2) - 1, b.lineCount() - 1 - first);
+    var cursor: usize = 0;
+    for (0..joins) |_| {
+        const end = b.lineEnd(first);
+        const cur_text = try b.line(first);
+        const cur_empty = cur_text.len == 0;
+        const ends_white = !cur_empty and (cur_text[cur_text.len - 1] == ' ' or cur_text[cur_text.len - 1] == '\t');
+        const next = try b.line(first + 1);
+        var skip: usize = 0;
+        if (spaces) {
+            while (skip < next.len and (next[skip] == ' ' or next[skip] == '\t')) skip += 1;
+        }
+        const add_space = spaces and !cur_empty and !ends_white and skip < next.len and next[skip] != ')';
+        try b.delete(end, end + 1 + skip);
+        if (add_space) try b.insert(end, " ");
+        cursor = end;
+    }
+    return cursor;
+}
+
+/// `r`: replaces `count` characters at `pos` with `ch`. A line break
+/// replaces them all with a single one. Returns where the cursor goes, or
+/// null when the line has fewer than `count` characters left.
+pub fn replaceChars(b: *Buffer, pos: usize, count: u32, ch: u21) !?usize {
+    const n = b.lineOf(pos);
+    const start = b.lineStart(n);
+    const text = try b.line(n);
+    var end = pos - start;
+    for (0..count) |_| {
+        if (end >= text.len) return null;
+        end += grapheme.next(text, end);
+    }
+    try b.delete(pos, start + end);
+    if (ch == '\n') {
+        try b.insert(pos, "\n");
+        return pos + 1;
+    }
+    var utf8: [4]u8 = undefined;
+    const len = std.unicode.utf8Encode(ch, &utf8) catch unreachable;
+    for (0..count) |k| try b.insert(pos + k * len, utf8[0..len]);
+    return pos + (count - 1) * len;
+}
+
+/// Visual `r`: replaces every character in `reg` except line breaks.
+pub fn replaceRegion(b: *Buffer, reg: Region, ch: u21) !void {
+    var utf8: [4]u8 = undefined;
+    const len = std.unicode.utf8Encode(ch, &utf8) catch unreachable;
+    var new: std.ArrayList(u8) = .empty;
+    defer new.deinit(b.gpa);
+    const old = try b.table.slice(b.gpa, reg.start, reg.end, &b.scratch);
+    var i: usize = 0;
+    while (i < old.len) {
+        if (old[i] == '\n') {
+            try new.append(b.gpa, '\n');
+            i += 1;
+            continue;
+        }
+        // Lines are rejoined by the newline above, so each line's text can
+        // be split into clusters on its own.
+        const line_end = std.mem.indexOfScalarPos(u8, old, i, '\n') orelse old.len;
+        i += grapheme.next(old[0..line_end], i);
+        try new.appendSlice(b.gpa, utf8[0..len]);
+    }
+    try b.delete(reg.start, reg.end);
+    try b.insert(reg.start, new.items);
 }
 
 const testing = std.testing;
@@ -159,4 +276,61 @@ test "change" {
     try expectChange("foo| bar", "w", .{}, "foo|bar");
     try expectChange("a\n|b\nc\nd", "j", .{}, "a\n|\nd");
     try expectChange("|a\nb", "G", .{}, "|");
+}
+
+fn expectText(b: *const Buffer, expected: []const u8) !void {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try b.table.write(&out.writer);
+    try testing.expectEqualStrings(expected, out.written());
+}
+
+test "shift" {
+    var b = try Buffer.initBytes(testing.allocator, "a\n\n  b\n\t\tc");
+    defer b.deinit(testing.io);
+    try testing.expectEqual(@as(usize, 1), try shift(&b, 0, 2, false, 1));
+    try expectText(&b, "\ta\n\n\t  b\n\t\tc");
+    _ = try shift(&b, 2, 3, true, 1);
+    try expectText(&b, "\ta\n\n  b\n\tc");
+    _ = try shift(&b, 0, 3, true, 2);
+    try expectText(&b, "a\n\nb\nc");
+}
+
+test "change case" {
+    var b = try Buffer.initBytes(testing.allocator, "héllo World");
+    defer b.deinit(testing.io);
+    try testing.expectEqual(@as(usize, 6), try changeCase(&b, .{ .start = 0, .end = 6, .linewise = false }, .upper));
+    try expectText(&b, "HÉLLO World");
+    _ = try changeCase(&b, .{ .start = 0, .end = b.len(), .linewise = true }, .toggle);
+    try expectText(&b, "héllo wORLD");
+}
+
+test "join" {
+    var b = try Buffer.initBytes(testing.allocator, "foo\n    bar\nbaz \n)x\n\nend");
+    defer b.deinit(testing.io);
+    try testing.expectEqual(@as(?usize, 3), try join(&b, 0, 2, true));
+    try expectText(&b, "foo bar\nbaz \n)x\n\nend");
+    // "baz " already ends in white space; the empty line gets no space.
+    try testing.expectEqual(@as(?usize, 14), try join(&b, 1, 3, true));
+    try expectText(&b, "foo bar\nbaz )x\nend");
+    try testing.expectEqual(@as(?usize, 14), try join(&b, 1, 2, true));
+    try expectText(&b, "foo bar\nbaz )x end");
+    try testing.expectEqual(@as(?usize, null), try join(&b, 1, 2, true));
+
+    var c = try Buffer.initBytes(testing.allocator, "a\n  b");
+    defer c.deinit(testing.io);
+    _ = try join(&c, 0, 2, false);
+    try expectText(&c, "a  b");
+}
+
+test "replace characters" {
+    var b = try Buffer.initBytes(testing.allocator, "abcd\nef");
+    defer b.deinit(testing.io);
+    try testing.expectEqual(@as(?usize, 3), try replaceChars(&b, 1, 2, 'é'));
+    try expectText(&b, "aééd\nef");
+    try testing.expectEqual(@as(?usize, null), try replaceChars(&b, 5, 2, 'x'));
+    try testing.expectEqual(@as(?usize, 6), try replaceChars(&b, 5, 1, '\n'));
+    try expectText(&b, "aéé\n\nef");
+    try replaceRegion(&b, .{ .start = 0, .end = b.len(), .linewise = false }, '-');
+    try expectText(&b, "---\n\n--");
 }
