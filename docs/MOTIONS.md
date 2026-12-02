@@ -52,7 +52,7 @@ The list below is a starting draft of common vim commands, all unchecked. Check 
 - [x] `gi`
 - [x] insert-mode: `<C-w> <C-u> <C-h>`
 - [ ] insert-mode: `<C-r>{reg}`
-- [x] insert-mode completion (M6): the LSP popup opens by itself as you type, nothing selected; `<C-n> <C-p>` select and insert an item (`<C-n>` also asks for the menu when none is open), `<C-y>` accepts, `<C-e>` cancels and restores the typed text; any other key, Esc and Enter included, keeps the selected item and does its usual job
+- [x] insert-mode completion (M6): the LSP popup opens by itself as you type, nothing selected; `<C-n> <C-p>` (or `<C-j> <C-k>`, sif's addition) select and insert an item (`<C-n>` also asks for the menu when none is open), `<C-y>` accepts, `<C-e>` cancels and restores the typed text; any other key, Esc and Enter included, keeps the selected item and does its usual job
 
 ## Visual
 - [x] `v V`
@@ -75,7 +75,7 @@ The list below is a starting draft of common vim commands, all unchecked. Check 
 - [x] `:noh`
 
 ## Sif-specific (Helix-borrowed UI, leader = Space)
-- [x] `<Space>f` file picker: opens in the current file's directory; type to filter, `<C-n>`/`<C-p>` or Up/Down to move, Enter opens a file or goes into a directory (Space too while the query is empty), Left goes up a directory, Esc closes; Space alone does nothing
+- [x] `<Space>f` file picker: opens in the current file's directory; type to filter, `<C-n>`/`<C-p>`, `<C-j>`/`<C-k>` or Up/Down to move, Enter opens a file or goes into a directory (Space too while the query is empty), Left goes up a directory, Esc closes; Space alone does nothing
 - [x] `gd` go-to-definition (LSP)
 - [x] `K` hover (LSP)
 - [x] `]d` `[d` next / previous diagnostic (LSP), with a count; no wrapping

@@ -171,6 +171,9 @@ pub const Editor = struct {
     doc_version: i64 = 0,
     /// The open document's diagnostics from that server.
     diagnostics: Diagnostics = .{},
+    /// The newest diagnostics sent during insert or replace mode, shown on
+    /// leaving it so that they don't flash while a word is half typed.
+    held: ?Diagnostics = null,
     /// The newest `gd` or `K` request; answers to older ones are dropped.
     request: ?Request = null,
     /// The text `K` shows, until the next key.
@@ -207,6 +210,7 @@ pub const Editor = struct {
         ed.clients.deinit(ed.gpa);
         if (ed.doc_uri) |u| ed.gpa.free(u);
         ed.diagnostics.deinit(ed.gpa);
+        if (ed.held) |*h| h.deinit(ed.gpa);
         if (ed.hover) |h| ed.gpa.free(h);
         if (ed.menu) |*m| m.deinit(ed.gpa);
         ed.closeSignature();
@@ -327,8 +331,8 @@ pub const Editor = struct {
             .char => |c| {
                 if (m.alt or m.super) return;
                 if (m.ctrl) {
-                    if (c == 'n') p.move(1);
-                    if (c == 'p') p.move(-1);
+                    if (c == 'n' or c == 'j') p.move(1);
+                    if (c == 'p' or c == 'k') p.move(-1);
                     return;
                 }
                 // While browsing, Space is Enter; in a query it separates terms.
@@ -444,7 +448,10 @@ pub const Editor = struct {
     /// Brings the syntax tree up to date with the buffer's edits.
     pub fn updateSyntax(ed: *Editor) !void {
         try ed.sendChanges();
-        for (ed.buf.edits.items) |e| ed.diagnostics.edited(e);
+        for (ed.buf.edits.items) |e| {
+            ed.diagnostics.edited(e);
+            if (ed.held) |*h| h.edited(e);
+        }
         if (ed.syntax) |*s| return s.update(&ed.buf);
         ed.buf.edits.clearRetainingCapacity();
     }
@@ -490,7 +497,11 @@ pub const Editor = struct {
                         if (ed.doc_server != c.server.id) return;
                         const uri = lsp_client.field(params, "uri") orelse return ed.lspFailed(c, error.BadMessage);
                         if (uri != .string or !std.mem.eql(u8, uri.string, ed.doc_uri.?)) return;
-                        ed.diagnostics.set(ed.gpa, &ed.buf, c.encoding, params) catch |err| return ed.lspFailed(c, err);
+                        const into = if (ed.mode == .insert or ed.mode == .replace) blk: {
+                            if (ed.held == null) ed.held = .{};
+                            break :blk &ed.held.?;
+                        } else &ed.diagnostics;
+                        into.set(ed.gpa, &ed.buf, c.encoding, params) catch |err| return ed.lspFailed(c, err);
                     },
                     .failed => |text| {
                         try ed.setMessage(true, "{s}: {s}", .{ c.name, text });
@@ -689,6 +700,8 @@ pub const Editor = struct {
         ed.buf.sync = null;
         ed.buf.clearChanges();
         ed.diagnostics.clear(ed.gpa);
+        if (ed.held) |*h| h.deinit(ed.gpa);
+        ed.held = null;
     }
 
     /// Starts the first of the language's servers that is installed, unless
@@ -1577,6 +1590,11 @@ pub const Editor = struct {
         }
         b.marks.last_insert = ed.cursor.pos;
         ed.mode = .normal;
+        if (ed.held) |h| {
+            ed.diagnostics.deinit(ed.gpa);
+            ed.diagnostics = h;
+            ed.held = null;
+        }
         const n = b.lineOf(ed.cursor.pos);
         const start = b.lineStart(n);
         if (ed.cursor.pos > start) {
@@ -1630,8 +1648,8 @@ pub const Editor = struct {
     /// the selected item as it stands and then does its usual job.
     fn menuKey(ed: *Editor, key: input.Key) !bool {
         if (key.mods.ctrl and key.code == .char) switch (key.code.char) {
-            'n', 'p' => {
-                try ed.menuMove(key.code.char == 'n');
+            'n', 'p', 'j', 'k' => {
+                try ed.menuMove(key.code.char == 'n' or key.code.char == 'j');
                 return true;
             },
             'y' => {
@@ -3123,6 +3141,11 @@ test "completion menu: select in place, wrap to the typed text, cancel, accept, 
     try expectText(&ed, "x\nfo");
     try feed(&ed, "<C-p>");
     try expectText(&ed, "x\nfoo");
+    // <C-j> and <C-k> move like <C-n> and <C-p>.
+    try feed(&ed, "<C-k>");
+    try expectText(&ed, "x\nfobar");
+    try feed(&ed, "<C-j>");
+    try expectText(&ed, "x\nfoo");
     try feed(&ed, "<C-e>");
     try expectText(&ed, "x\nfo");
     try testing.expectEqual(null, ed.menu);
@@ -3158,4 +3181,19 @@ test "]d and [d jump between diagnostics, with counts, without wrapping" {
     try testing.expectEqual(@as(usize, 3), ed.cursor.pos);
     try feed(&ed, "<C-o>");
     try testing.expectEqual(@as(usize, 9), ed.cursor.pos);
+}
+
+test "diagnostics sent during insert mode wait for Esc, moving with the text meanwhile" {
+    var ed = try initText("ab");
+    defer ed.deinit();
+    try feed(&ed, "i");
+    ed.held = .{};
+    try ed.held.?.items.append(testing.allocator, .{ .start = 0, .end = 1, .severity = .err, .message = try testing.allocator.dupe(u8, "m") });
+    try feed(&ed, "xy");
+    try ed.updateSyntax();
+    try testing.expectEqual(@as(usize, 0), ed.diagnostics.items.items.len);
+    try feed(&ed, "<esc>");
+    try testing.expectEqual(null, ed.held);
+    // Typed in front of it, so it moved two bytes on.
+    try testing.expectEqual(@as(usize, 2), ed.diagnostics.items.items[0].start);
 }

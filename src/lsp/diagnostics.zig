@@ -64,19 +64,14 @@ pub const Diagnostics = struct {
         }.lessThan);
     }
 
-    /// Moves them as an edit moved the text. Positions inside replaced
-    /// text go to its start.
+    /// Moves them as an edit moved the text. Text inserted where a range
+    /// starts or ends goes outside it; positions inside replaced text go to
+    /// its start.
     pub fn edited(d: *Diagnostics, e: buffer.Edit) void {
         for (d.items.items) |*x| {
-            x.start = map(x.start, e);
-            x.end = map(x.end, e);
+            x.start = if (x.start >= e.old_end) x.start - e.old_end + e.new_end else @min(x.start, e.start);
+            x.end = @max(x.start, if (x.end <= e.start) x.end else if (x.end >= e.old_end) x.end - e.old_end + e.new_end else e.start);
         }
-    }
-
-    fn map(pos: usize, e: buffer.Edit) usize {
-        if (pos <= e.start) return pos;
-        if (pos >= e.old_end) return pos - e.old_end + e.new_end;
-        return e.start;
     }
 };
 
