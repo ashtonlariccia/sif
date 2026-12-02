@@ -572,9 +572,16 @@ fn captureName(q: *const c.TSQuery, id: u32) []const u8 {
     return p[0..len];
 }
 
+/// Tree-sitter leaves `captures` null for a match with no captures, and
+/// slicing a null C pointer panics even at length 0.
+pub fn matchCaptures(m: *const c.TSQueryMatch) []const c.TSQueryCapture {
+    if (m.capture_count == 0) return &.{};
+    return m.captures[0..m.capture_count];
+}
+
 /// The first node `m` captured as `id`.
 pub fn captured(m: *const c.TSQueryMatch, id: u32) ?c.TSNode {
-    for (m.captures[0..m.capture_count]) |cap| {
+    for (matchCaptures(m)) |cap| {
         if (cap.index == id) return cap.node;
     }
     return null;

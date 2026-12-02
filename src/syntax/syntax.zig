@@ -390,7 +390,7 @@ const Painter = struct {
         var m: c.TSQueryMatch = undefined;
         while (c.ts_query_cursor_next_match(cursor, &m)) {
             if (!try q.accepts(&m, p.buf, p.arena)) continue;
-            for (m.captures[0..m.capture_count]) |cap| {
+            for (language.matchCaptures(&m)) |cap| {
                 const style = q.styles[cap.index];
                 if (style == 0) continue;
                 try caps.append(p.arena, .{
@@ -589,6 +589,13 @@ test "incremental edits give the same tree as a fresh parse" {
     try f.expectFreshTree();
 }
 
+test "highlights a match with no captures" {
+    var f: Fixture = .{ .buf = try Buffer.initBytes(testing.allocator, "use std::io::{};\n") };
+    defer f.deinit();
+    try f.init("rust");
+    _ = try f.highlight();
+}
+
 test "markdown injects inline markup and fenced code" {
     const text = "# Title\n\nsome *em* text\n\n```zig\nconst x = 1;\n```\n";
     var f: Fixture = .{ .buf = try Buffer.initBytes(testing.allocator, text) };
@@ -707,7 +714,7 @@ const Indenter = struct {
         while (c.ts_query_cursor_next_match(cursor, &m)) {
             if (!try q.accepts(&m, buf, arena)) continue;
             const scope = q.patterns[m.pattern_index].scope;
-            for (m.captures[0..m.capture_count]) |cap| {
+            for (language.matchCaptures(&m)) |cap| {
                 const entry = try ind.captures.getOrPut(arena, @intFromPtr(cap.node.id));
                 if (!entry.found_existing) entry.value_ptr.* = .{};
                 const f = entry.value_ptr;
