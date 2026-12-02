@@ -587,6 +587,15 @@ test "incremental edits give the same tree as a fresh parse" {
     _ = try f.buf.redoStep(0);
     _ = try f.highlight();
     try f.expectFreshTree();
+
+    // Undoing a change inside a piece edits only the changed bytes.
+    f.buf.startStep(0);
+    try f.buf.insert(f.buf.lineStart(1) + 3, "1 + ");
+    _ = try f.highlight();
+    _ = try f.buf.undoStep(0);
+    try testing.expect(f.buf.edits.items[0].start > 0);
+    _ = try f.highlight();
+    try f.expectFreshTree();
 }
 
 test "highlights a match with no captures" {

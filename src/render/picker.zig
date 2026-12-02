@@ -102,7 +102,7 @@ pub fn draw(ed: *Editor, p: *Picker, g: *Grid, arena: std.mem.Allocator) !view.C
 }
 
 /// A border around `w` x `h` cells at `x0, y0`, filled with `inside`.
-fn box(g: *Grid, x0: u16, y0: u16, w: u16, h: u16, border: Style, inside: Style) !void {
+pub fn box(g: *Grid, x0: u16, y0: u16, w: u16, h: u16, border: Style, inside: Style) !void {
     const x1 = x0 + w - 1;
     const y1 = y0 + h - 1;
     for (y0..y1 + 1) |y| g.fill(x0, x1 + 1, @intCast(y), inside);

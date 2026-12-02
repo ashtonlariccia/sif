@@ -80,6 +80,12 @@ pub const Command = union(enum) {
     surround_add: struct { target: Target, args: motions.Args, ch: u8 },
     /// `<Space>f`.
     picker,
+    /// `gd`: the language server's definition of the symbol at the cursor.
+    definition,
+    /// `K`: the language server's hover text for it.
+    hover,
+    /// `]d` `[d`: the next or previous diagnostic's start.
+    diagnostic: struct { next: bool, count: u32 },
 };
 
 const CharArg = enum { f, F, t, T, r, m, backtick, quote, surround_target, surround_with, surround_add, surround_visual };
@@ -133,7 +139,7 @@ pub const Pending = struct {
         }
         if (p.prefix) |first| return p.second(first, c, visual);
 
-        if (c == 'g' or ((c == 'z' or c == ' ') and p.op == null and !visual) or ((c == 'i' or c == 'a') and (p.op != null or visual))) {
+        if (c == 'g' or ((c == 'z' or c == ' ' or c == '[' or c == ']') and p.op == null and !visual) or ((c == 'i' or c == 'a') and (p.op != null or visual))) {
             p.prefix = c;
             return null;
         }
@@ -317,6 +323,10 @@ pub const Pending = struct {
                     p.* = .{};
                     return .reselect;
                 }
+                if (c == 'd' and p.op == null and !visual) {
+                    p.* = .{};
+                    return .definition;
+                }
                 const e = motions.find(&.{ 'g', c }) orelse return p.cancel();
                 return p.finish(.{ .motion = e });
             },
@@ -334,6 +344,11 @@ pub const Pending = struct {
             ' ' => {
                 p.* = .{};
                 return if (c == 'f') .picker else null;
+            },
+            '[', ']' => {
+                const count = p.count orelse 1;
+                p.* = .{};
+                return if (c == 'd') .{ .diagnostic = .{ .next = first == ']', .count = count } } else null;
             },
             else => {
                 const kind = textobjects.fromKey(c) orelse return p.cancel();
@@ -397,6 +412,7 @@ pub const Pending = struct {
             'J' => .{ .join = .{ .spaces = true, .count = count } },
             'v' => .{ .visual_mode = .char },
             'V' => .{ .visual_mode = .line },
+            'K' => .hover,
             // Shorthands for an operator and a motion.
             'x' => p.opCmd(.delete, .{ .motion = motions.find("l").? }),
             'X' => p.opCmd(.delete, .{ .motion = motions.find("h").? }),
@@ -588,4 +604,8 @@ test "visual keys" {
     try testing.expect(feedVisual(&p, "A").?.visual.action.block_insert);
     try testing.expect(feedVisual(&p, "o").? == .swap_ends);
     try testing.expect(feedAll(&p, "gv").? == .reselect);
+    try testing.expect(feedAll(&p, "gd").? == .definition);
+    try testing.expect(feedAll(&p, "K").? == .hover);
+    try testing.expect(feedAll(&p, "]d").?.diagnostic.next);
+    try testing.expectEqual(@as(u32, 2), feedAll(&p, "2[d").?.diagnostic.count);
 }

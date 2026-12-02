@@ -69,7 +69,17 @@ pub const Ui = struct {
     text_inactive: Style = .{ .attrs = .{ .dim = true } },
     special: Style = .{ .attrs = .{ .bold = true } },
     directory: Style = .{},
+    /// The hover box (`ui.popup`).
+    popup: Style = .{},
+    /// The completion menu and its selected row (`ui.menu`,
+    /// `ui.menu.selected`).
+    menu: Style = .{},
+    menu_selected: Style = .{ .attrs = .{ .reverse = true } },
     err: Style = .{},
+    /// Diagnostics: the color of their text (`error`, `warning`, `info`,
+    /// `hint`) and of their range (`diagnostic.*`), by severity.
+    severity: [4]Style = @splat(.{}),
+    range: [4]Style = @splat(.{ .attrs = .{ .underline = true } }),
 
     fn from(t: *const Theme) Ui {
         const d: Ui = .{};
@@ -95,7 +105,22 @@ pub const Ui = struct {
             .text_inactive = t.resolve("ui.text.inactive", d.text_inactive),
             .special = t.resolve("special", d.special),
             .directory = t.resolve("ui.text.directory", d.directory),
+            .popup = t.resolve("ui.popup", d.popup),
+            .menu = t.resolve("ui.menu", d.menu),
+            .menu_selected = t.resolve("ui.menu.selected", d.menu_selected),
             .err = t.resolve("error", d.err),
+            .severity = .{
+                t.resolve("error", d.severity[0]),
+                t.resolve("warning", d.severity[1]),
+                t.resolve("info", d.severity[2]),
+                t.resolve("hint", d.severity[3]),
+            },
+            .range = .{
+                t.resolve("diagnostic.error", d.range[0]),
+                t.resolve("diagnostic.warning", d.range[1]),
+                t.resolve("diagnostic.info", d.range[2]),
+                t.resolve("diagnostic.hint", d.range[3]),
+            },
         };
     }
 };
@@ -164,7 +189,14 @@ fn parseStyle(value: toml.Value, palette: *const std.StringHashMapUnmanaged([]co
             var s: Style = .{};
             if (t.get("fg")) |c| s.fg = try parseColor(try str(c), palette);
             if (t.get("bg")) |c| s.bg = try parseColor(try str(c), palette);
-            if (t.get("underline")) |_| s.attrs.underline = true;
+            if (t.get("underline")) |u| {
+                s.attrs.underline = true;
+                if (u == .table) {
+                    if (u.table.get("color")) |c| s.ul = try parseColor(try str(c), palette);
+                    // Dotted, dashed and double underlines are drawn straight.
+                    if (u.table.get("style")) |st| s.attrs.curl = std.mem.eql(u8, try str(st), "curl");
+                }
+            }
             if (t.get("modifiers")) |m| {
                 if (m != .array) return error.ThemeInvalid;
                 for (m.array.items) |item| {
@@ -200,6 +232,7 @@ pub fn patch(a: Style, b: Style) Style {
     return .{
         .fg = if (b.fg == .default) a.fg else b.fg,
         .bg = if (b.bg == .default) a.bg else b.bg,
+        .ul = if (b.ul == .default) a.ul else b.ul,
         .attrs = @bitCast(@as(u8, @bitCast(a.attrs)) | @as(u8, @bitCast(b.attrs))),
     };
 }
@@ -225,6 +258,10 @@ test "the shipped catppuccin theme, and one inheriting from it" {
     var diag: Diagnostic = .{};
     const t = try load(arena.allocator(), testing.io, &.{ dir, "runtime" }, "mine", &diag);
     try testing.expectEqual(Color.default, t.ui.background.bg);
+    // Diagnostics: a curly red underline, and red text.
+    try testing.expect(t.ui.range[0].attrs.curl);
+    try testing.expectEqual(Color{ .rgb = 0xf38ba8 }, t.ui.range[0].ul);
+    try testing.expectEqual(Color{ .rgb = 0xf38ba8 }, t.ui.severity[0].fg);
     try testing.expectEqual(Color{ .rgb = 0xf9e2af }, t.ui.linenr_selected.fg);
     try testing.expect(t.ui.linenr_selected.attrs.bold);
     try testing.expectEqual(Color{ .rgb = 0xf5e0dc }, t.ui.cursor_normal.bg);

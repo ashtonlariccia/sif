@@ -13,12 +13,16 @@ pub const Attrs = packed struct(u8) {
     italic: bool = false,
     underline: bool = false,
     reverse: bool = false,
-    _: u3 = 0,
+    /// A curly underline in place of a straight one.
+    curl: bool = false,
+    _: u2 = 0,
 };
 
 pub const Style = struct {
     fg: Color = .default,
     bg: Color = .default,
+    /// The underline's color; default is the text's.
+    ul: Color = .default,
     attrs: Attrs = .{},
 };
 

@@ -16,6 +16,13 @@ const theme = @import("../config/theme.zig");
 const patch = theme.patch;
 const Shape = @import("../config/config.zig").Shape;
 const picker = @import("picker.zig");
+const hover = @import("hover.zig");
+const completion = @import("completion.zig");
+const signature = @import("signature.zig");
+const Diagnostic = @import("../lsp/diagnostics.zig").Diagnostic;
+
+/// Columns between the end of a line's text and its diagnostic message.
+const lens_gap = 2;
 
 /// Where the terminal cursor goes. A block cursor is drawn into its cell
 /// instead, and the terminal cursor hidden.
@@ -86,24 +93,46 @@ pub fn draw(ed: *Editor, g: *Grid, arena: std.mem.Allocator) !Cursor {
     else
         &.{};
 
-    var ctx: LineStyles = .{ .theme = &ed.config.theme, .pattern = ed.highlightPattern(), .sel = sel, .bracket = bracket };
+    // The diagnostics that reach the screen.
+    var diags: std.ArrayList(Diagnostic) = .empty;
+    for (ed.diagnostics.items.items) |d| {
+        if (d.start > b.lineEnd(last)) break;
+        if (d.end >= view_start) try diags.append(arena, d);
+    }
+
+    var ctx: LineStyles = .{ .theme = &ed.config.theme, .pattern = ed.highlightPattern(), .sel = sel, .bracket = bracket, .diags = diags.items };
     for (0..text_h) |row| {
         const n = ed.top + row;
         if (n >= count) break;
         ctx.cols = if (block) |k| (if (n >= k.first and n <= k.last) .{ k.left, k.right } else null) else null;
         const y: u16 = @intCast(row);
+        const start = b.lineStart(n);
+        const end = b.lineEnd(n);
+        // The most severe diagnostic that starts on the line colors its
+        // number, and its message follows the text.
+        var lens: ?Diagnostic = null;
+        for (diags.items) |d| {
+            if (d.start < start or d.start > end) continue;
+            if (lens == null or @backingInt(d.severity) < @backingInt(lens.?.severity)) lens = d;
+        }
         const num = if (ed.config.line_number == .absolute or n == cur_line)
             n + 1
         else
             @max(n, cur_line) - @min(n, cur_line);
         var num_buf: [24]u8 = undefined;
         const s = std.fmt.bufPrint(&num_buf, "{d}", .{num}) catch unreachable;
-        const style = patch(patch(base, if (n == cur_line) ui.linenr_selected else ui.linenr), bold);
+        var style = patch(patch(base, if (n == cur_line) ui.linenr_selected else ui.linenr), bold);
+        if (lens) |d| style = patch(style, .{ .fg = ui.severity[@backingInt(d.severity)].fg });
         _ = try g.print(gutter - 1 - @as(u16, @intCast(s.len)), y, gutter - 1, s, style);
         const line_base = if (n == cur_line and ed.config.cursorline) patch(base, ui.cursorline) else base;
-        const start = b.lineStart(n);
-        const line_styles = if (styles.len > 0) styles[start - view_start ..][0 .. b.lineEnd(n) - start] else styles;
-        try drawLine(g, try b.line(n), gutter, y, ed.left, text_w, line_base, start, &ctx, line_styles);
+        const line_styles = if (styles.len > 0) styles[start - view_start ..][0 .. end - start] else styles;
+        const text = try b.line(n);
+        try drawLine(g, text, gutter, y, ed.left, text_w, line_base, start, &ctx, line_styles);
+        if (lens) |d| {
+            const x = gutter + (grapheme.columnOf(text, text.len, tab_width) -| ed.left) + lens_gap;
+            const message = d.message[0 .. std.mem.indexOfScalar(u8, d.message, '\n') orelse d.message.len];
+            if (x < g.width) _ = try g.print(@intCast(x), y, g.width, message, patch(line_base, ui.severity[@backingInt(d.severity)]));
+        }
     }
 
     try drawStatus(ed, g, text_h, cur_line, cur_col);
@@ -129,6 +158,12 @@ pub fn draw(ed: *Editor, g: *Grid, arena: std.mem.Allocator) !Cursor {
     };
     const x = gutter + @as(u16, @intCast(cur_col - ed.left));
     const y: u16 = @intCast(cur_line - ed.top);
+    try hover.draw(ed, g, x, y, text_h, arena);
+    if (ed.menu) |m| {
+        const start_col = grapheme.columnOf(try b.line(cur_line), m.start - b.lineStart(cur_line), tab_width);
+        try completion.draw(ed, g, gutter + @as(u16, @intCast(start_col -| ed.left)), y, text_h);
+    }
+    try signature.draw(ed, g, x, y);
     if (shape == .block) {
         const cell = g.at(x, y);
         cell.style = patch(cell.style, cursor_style);
@@ -141,8 +176,9 @@ pub fn draw(ed: *Editor, g: *Grid, arena: std.mem.Allocator) !Cursor {
 const Span = struct { start: usize, end: usize };
 
 /// What styles text besides its syntax: search matches of `pattern`, the
-/// visual selection `sel` or the columns `cols` of a visual block, and the
-/// bracket at `bracket` matching the one under the cursor.
+/// visual selection `sel` or the columns `cols` of a visual block, the
+/// bracket at `bracket` matching the one under the cursor, and the ranges
+/// of `diags`.
 pub const LineStyles = struct {
     theme: *const theme.Theme,
     pattern: ?search.Pattern,
@@ -150,6 +186,7 @@ pub const LineStyles = struct {
     /// Display columns, end exclusive.
     cols: ?[2]usize = null,
     bracket: ?usize,
+    diags: []const Diagnostic = &.{},
 };
 
 /// Draws one line of text, which starts at byte `line_start`, over
@@ -180,6 +217,13 @@ pub fn drawLine(g: *Grid, text: []const u8, x0: u16, y: u16, left: usize, width:
         else if (ctx.cols) |c| col >= c[0] and col < c[1] else false;
         var style = line_base;
         if (styles.len > 0 and styles[at] != 0) style = patch(style, ctx.theme.highlightStyle(styles[at]));
+        // An empty range still marks the character it starts at.
+        var severity: ?usize = null;
+        for (ctx.diags) |d| {
+            if (line_start + at < d.start or line_start + at >= @max(d.end, d.start + 1)) continue;
+            severity = @min(severity orelse 3, @backingInt(d.severity));
+        }
+        if (severity) |sv| style = patch(style, ui.range[sv]);
         if (in_match) style = patch(style, ui.search);
         if (in_sel) style = patch(style, ui.selection);
         if (ctx.bracket == line_start + at) style = patch(style, ui.cursor_match);
@@ -358,4 +402,89 @@ test "catppuccin: cursor colors, bold UI, and the matching bracket" {
     cur = try draw(&ed, &g, testing.allocator);
     try testing.expectEqual(Shape.bar, cur.shape);
     try testing.expectEqual(Color{ .rgb = 0xa6e3a1 }, cur.color);
+}
+
+test "diagnostics: underlined range, colored line number, and the message after the text" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var errors: std.ArrayList([]const u8) = .empty;
+    const cfg = try @import("../config/config.zig").load(arena.allocator(), testing.io, &.{}, &.{"runtime"}, &errors);
+    var ed: Editor = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .buf = try Buffer.initBytes(testing.allocator, "let x\nok"),
+        .config = &cfg,
+    };
+    defer ed.deinit();
+    try ed.diagnostics.items.append(testing.allocator, .{
+        .start = 4,
+        .end = 5,
+        .severity = .err,
+        .message = try testing.allocator.dupe(u8, "bad x\nmore"),
+    });
+    var g = try Grid.init(testing.allocator, 30, 5);
+    defer g.deinit();
+    ed.cursor.pos = 6;
+    _ = try draw(&ed, &g, arena.allocator());
+    var buf: [128]u8 = undefined;
+    // Only the first line of the message, two columns after the text.
+    try testing.expectEqualStrings("  1 let x  bad x", rowText(&g, 0, &buf));
+    const red: Color = .{ .rgb = 0xf38ba8 };
+    try testing.expectEqual(red, g.at(2, 0).style.fg);
+    try testing.expectEqual(red, g.at(11, 0).style.fg);
+    // `x` has a curly red underline; `let` has none.
+    try testing.expect(g.at(8, 0).style.attrs.curl);
+    try testing.expectEqual(red, g.at(8, 0).style.ul);
+    try testing.expect(!g.at(4, 0).style.attrs.underline);
+    // The line without a diagnostic keeps its number color.
+    try testing.expect(!std.meta.eql(red, g.at(2, 1).style.fg));
+}
+
+test "hover text: a box under the cursor, wrapped, closed by the next key" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ed: Editor = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .buf = try Buffer.initBytes(testing.allocator, "a\nb\nc\nd\ne\nf"),
+    };
+    defer ed.deinit();
+    ed.hover = try testing.allocator.dupe(u8, "fn f()\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+    var g = try Grid.init(testing.allocator, 16, 8);
+    defer g.deinit();
+    _ = try draw(&ed, &g, arena.allocator());
+    var buf: [256]u8 = undefined;
+    // 14 columns inside the box: the x's wrap after 14, and the box,
+    // as wide as the screen, is cut to the 5 rows under the cursor.
+    try testing.expectEqualStrings("┌──────────────┐", rowText(&g, 1, &buf));
+    try testing.expectEqualStrings("│fn f()        │", rowText(&g, 2, &buf));
+    try testing.expectEqualStrings("│xxxxxxxxxxxxxx│", rowText(&g, 3, &buf));
+    try testing.expectEqualStrings("│xxxxxxxxxxxxxx│", rowText(&g, 4, &buf));
+    try testing.expectEqualStrings("└──────────────┘", rowText(&g, 5, &buf));
+
+    try ed.handleKey(.{ .code = .esc });
+    try testing.expectEqual(null, ed.hover);
+}
+
+test "signature help: one row over the cursor, the active parameter highlighted" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ed: Editor = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .buf = try Buffer.initBytes(testing.allocator, "a\nadd(1, "),
+    };
+    defer ed.deinit();
+    const label = try testing.allocator.dupe(u8, "add(a, b)");
+    ed.signature = .{ .label = label, .active = .{ 7, 8 } };
+    ed.mode = .insert;
+    ed.cursor.pos = ed.buf.len();
+    var g = try Grid.init(testing.allocator, 30, 5);
+    defer g.deinit();
+    _ = try draw(&ed, &g, arena.allocator());
+    var buf: [128]u8 = undefined;
+    // The cursor is at column 4 + 7 on row 1; the box starts there.
+    try testing.expectEqualStrings("  1 a       add(a, b)", rowText(&g, 0, &buf));
+    try testing.expect(!std.meta.eql(g.at(19, 0).style, g.at(18, 0).style));
+    try testing.expectEqualStrings("b", g.bytes(g.at(19, 0).*));
 }

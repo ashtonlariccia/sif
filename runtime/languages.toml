@@ -1,6 +1,33 @@
 # From Helix (https://github.com/helix-editor/helix) languages.toml, MPL-2.0
 # (see runtime/queries/LICENSE): the [[language]] entries for the curated
-# languages, without their debugger and auto-pairs sections.
+# languages, without their debugger and auto-pairs sections, and the
+# [language-server] commands they name, without their config.
+
+[language-server]
+ansible-language-server = { command = "ansible-language-server", args = ["--stdio"] }
+bash-language-server = { command = "bash-language-server", args = ["start"] }
+clangd = { command = "clangd" }
+golangci-lint-lsp = { command = "golangci-lint-langserver" }
+gopls = { command = "gopls" }
+jedi = { command = "jedi-language-server" }
+lua-language-server = { command = "lua-language-server" }
+markdown-oxide = { command = "markdown-oxide" }
+marksman = { command = "marksman", args = ["server"] }
+nil = { command = "nil" }
+nixd = { command = "nixd" }
+pylsp = { command = "pylsp" }
+ruff = { command = "ruff", args = ["server"] }
+rust-analyzer = { command = "rust-analyzer" }
+superhtml = { command = "superhtml", args = ["lsp"] }
+taplo = { command = "taplo", args = ["lsp", "stdio"] }
+tombi = { command = "tombi", args = ["lsp"] }
+ty = { command = "ty", args = ["server"] }
+typescript-language-server = { command = "typescript-language-server", args = ["--stdio"] }
+vscode-css-language-server = { command = "vscode-css-language-server", args = ["--stdio"] }
+vscode-html-language-server = { command = "vscode-html-language-server", args = ["--stdio"] }
+vscode-json-language-server = { command = "vscode-json-language-server", args = ["--stdio"] }
+yaml-language-server = { command = "yaml-language-server", args = ["--stdio"] }
+zls = { command = "zls" }
 
 [[language]]
 name = "zig"

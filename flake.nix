@@ -42,6 +42,7 @@
           pkgs.pkg-config
           pkgs.tree-sitter
           pkgs.hyperfine
+          pkgs.rust-analyzer
         ];
         UCD = "${pkgs.unicode-character-database}/share/unicode";
         shellHook = ''

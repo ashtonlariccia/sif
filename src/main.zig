@@ -40,6 +40,11 @@ pub fn main(init: std.process.Init) !void {
     if (errors.items.len > 0) {
         try ed.setMessage(true, "{s}{s}", .{ errors.items[0], if (errors.items.len > 1) " (and more)" else "" });
     }
+    // A language server that exits makes writes to it fail with EPIPE
+    // instead of killing sif.
+    _ = try tty.check(std.os.linux.sigaction(.PIPE, &.{ .handler = .{ .handler = std.os.linux.SIG.IGN }, .mask = std.os.linux.sigemptyset(), .flags = 0 }, null));
+    ed.lsp = true;
+    if (ed.lang) |l| try ed.startClient(l);
     var term = try tty.Tty.init();
     defer term.deinit();
     try loop.run(init.gpa, &term, &ed, &queue);
@@ -100,4 +105,9 @@ test {
     _ = @import("picker/picker.zig");
     _ = @import("picker/preview.zig");
     _ = @import("render/picker.zig");
+    _ = @import("lsp/rpc.zig");
+    _ = @import("lsp/server.zig");
+    _ = @import("lsp/client.zig");
+    _ = @import("lsp/diagnostics.zig");
+    _ = @import("lsp/completion.zig");
 }

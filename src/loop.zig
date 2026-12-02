@@ -25,6 +25,10 @@ pub const Message = union(enum) {
     loaded: struct { index: usize, result: anyerror!?*Language },
     /// File picker matches; the receiver frees them.
     picked: *Results,
+    /// A message from a language server; the receiver frees it.
+    lsp: struct { server: u64, msg: std.json.Parsed(std.json.Value) },
+    /// A language server's output ended, normally or with `err`.
+    lsp_closed: struct { server: u64, err: ?anyerror },
 };
 
 /// Workers post messages here and wake the poll loop through `fd`.

@@ -212,6 +212,7 @@ fn write(ed: *Editor) !bool {
     };
     const lines = if (ed.buf.empty) 0 else ed.buf.lineCount();
     try ed.setMessage(false, "\"{s}\" {d}L, {d}B written", .{ path, lines, size });
+    try ed.documentSaved();
     return true;
 }
 

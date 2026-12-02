@@ -22,6 +22,10 @@ const syntax = @import("syntax/syntax.zig");
 const Syntax = syntax.Syntax;
 const loop = @import("loop.zig");
 const Picker = @import("picker/picker.zig").Picker;
+const lsp_client = @import("lsp/client.zig");
+const Client = lsp_client.Client;
+const Diagnostics = @import("lsp/diagnostics.zig").Diagnostics;
+const completion = @import("lsp/completion.zig");
 
 /// What `run` and `repeat`, which call each other, can fail with: typing
 /// updates the syntax tree for auto-pairs.
@@ -57,6 +61,15 @@ pub const Block = struct { first: usize, last: usize, left: usize, right: usize 
 /// `last`. Lines shorter than `col` are padded with spaces when `pad` is
 /// set and skipped otherwise.
 const BlockInsert = struct { first: usize, last: usize, col: usize, pad: bool };
+
+/// A request to a language server whose answer the editor waits for.
+const Request = struct {
+    server: u64,
+    id: i64,
+    kind: Kind,
+
+    const Kind = enum { definition, hover };
+};
 
 pub const Editor = struct {
     gpa: Allocator,
@@ -146,6 +159,29 @@ pub const Editor = struct {
     picker: ?Picker = null,
     /// The last picker's session, so results meant for a closed one are dropped.
     picker_session: u64 = 0,
+    /// Running language servers, at most one per language, kept until exit.
+    clients: std.ArrayList(Client) = .empty,
+    /// Whether opening a file starts its language server. Set by main;
+    /// tests leave it off so that they never run one.
+    lsp: bool = false,
+    /// The language server that has the buffer open, the URI it knows it by,
+    /// and the version of the last change sent.
+    doc_server: ?u64 = null,
+    doc_uri: ?[]u8 = null,
+    doc_version: i64 = 0,
+    /// The open document's diagnostics from that server.
+    diagnostics: Diagnostics = .{},
+    /// The newest `gd` or `K` request; answers to older ones are dropped.
+    request: ?Request = null,
+    /// The text `K` shows, until the next key.
+    hover: ?[]u8 = null,
+    /// The completion menu, while one is open in insert mode.
+    menu: ?completion.Menu = null,
+    /// The newest completion request, and where the word it completes starts.
+    completion_request: ?struct { server: u64, id: i64, start: usize } = null,
+    /// The signature of the call being typed, until `)` or leaving insert.
+    signature: ?lsp_client.Signature = null,
+    signature_request: ?struct { server: u64, id: i64 } = null,
 
     /// Takes ownership of `langs`; `cfg` must outlive the editor.
     pub fn init(gpa: Allocator, io: Io, path: ?[]const u8, cfg: *const config.Config, langs: language.Languages, queue: ?*loop.Queue) !Editor {
@@ -167,6 +203,13 @@ pub const Editor = struct {
     pub fn deinit(ed: *Editor) void {
         if (ed.picker) |*p| p.close();
         if (ed.syntax) |*s| s.deinit();
+        for (ed.clients.items) |*c| c.stop();
+        ed.clients.deinit(ed.gpa);
+        if (ed.doc_uri) |u| ed.gpa.free(u);
+        ed.diagnostics.deinit(ed.gpa);
+        if (ed.hover) |h| ed.gpa.free(h);
+        if (ed.menu) |*m| m.deinit(ed.gpa);
+        ed.closeSignature();
         ed.langs.deinit(ed.gpa);
         // Every worker has been joined; free what they posted that was not taken.
         if (ed.queue) |q| {
@@ -175,6 +218,8 @@ pub const Editor = struct {
                 // A failed load left nothing to free.
                 .loaded => |l| if (l.result catch null) |lang| language.Languages.discard(ed.gpa, lang),
                 .picked => |r| r.destroy(ed.gpa),
+                .lsp => |l| l.msg.deinit(),
+                .lsp_closed => {},
             };
             q.items.clearRetainingCapacity();
         }
@@ -192,6 +237,12 @@ pub const Editor = struct {
     }
 
     pub fn handleKey(ed: *Editor, key: input.Key) !void {
+        // The hover text closes on any key; Esc does nothing else.
+        if (ed.hover) |h| {
+            ed.gpa.free(h);
+            ed.hover = null;
+            if (key.code == .esc) return;
+        }
         if (ed.picker != null) return ed.pickerKey(key);
         // Ctrl+Shift+C copies to the system clipboard, apart from the registers.
         const m = key.mods;
@@ -351,7 +402,9 @@ pub const Editor = struct {
 
     /// Replaces the buffer with `path`.
     pub fn open(ed: *Editor, path: []const u8) !void {
-        const buf = try Buffer.open(ed.gpa, ed.io, path);
+        var buf = try Buffer.open(ed.gpa, ed.io, path);
+        errdefer buf.deinit(ed.io);
+        try ed.closeDocument();
         if (ed.syntax) |*s| s.deinit();
         ed.syntax = null;
         ed.waiting_lang = null;
@@ -372,6 +425,8 @@ pub const Editor = struct {
     fn loadSyntax(ed: *Editor) !void {
         const index = ed.langs.forPath(ed.buf.path orelse return) orelse return;
         ed.lang = index;
+        try ed.startClient(index);
+        try ed.openDocument();
         switch (try ed.langs.get(ed.gpa, ed.io, index)) {
             .ready => |l| ed.syntax = try Syntax.init(ed.gpa, l, &ed.buf, ed.queue),
             .loading => ed.waiting_lang = index,
@@ -388,6 +443,8 @@ pub const Editor = struct {
 
     /// Brings the syntax tree up to date with the buffer's edits.
     pub fn updateSyntax(ed: *Editor) !void {
+        try ed.sendChanges();
+        for (ed.buf.edits.items) |e| ed.diagnostics.edited(e);
         if (ed.syntax) |*s| return s.update(&ed.buf);
         ed.buf.edits.clearRetainingCapacity();
     }
@@ -420,6 +477,236 @@ pub const Editor = struct {
                 if (ed.picker) |*p| if (p.session == r.session) return p.receive(r);
                 r.destroy(ed.gpa);
             },
+            .lsp => |l| {
+                defer l.msg.deinit();
+                // A server that was stopped may have left messages behind.
+                const i = ed.clientFor(l.server) orelse return;
+                const c = &ed.clients.items[i];
+                const event = c.handle(l.msg.value) catch |err| return ed.lspFailed(c, err);
+                switch (event) {
+                    .none => {},
+                    .ready => try ed.openDocument(),
+                    .diagnostics => |params| {
+                        if (ed.doc_server != c.server.id) return;
+                        const uri = lsp_client.field(params, "uri") orelse return ed.lspFailed(c, error.BadMessage);
+                        if (uri != .string or !std.mem.eql(u8, uri.string, ed.doc_uri.?)) return;
+                        ed.diagnostics.set(ed.gpa, &ed.buf, c.encoding, params) catch |err| return ed.lspFailed(c, err);
+                    },
+                    .failed => |text| {
+                        try ed.setMessage(true, "{s}: {s}", .{ c.name, text });
+                        ed.removeClient(i);
+                    },
+                    .response => |r| {
+                        if (ed.signature_request) |sr| if (sr.server == c.server.id and sr.id == r.id) {
+                            ed.signature_request = null;
+                            if (r.err) |text| return ed.setMessage(true, "{s}: {s}", .{ c.name, text });
+                            if (ed.mode != .insert) return;
+                            const sig = lsp_client.signature(ed.gpa, r.result, c.encoding) catch |err| return ed.lspFailed(c, err);
+                            ed.closeSignature();
+                            ed.signature = sig;
+                            return;
+                        };
+                        if (ed.completion_request) |cr| if (cr.server == c.server.id and cr.id == r.id) {
+                            ed.completion_request = null;
+                            if (r.err) |text| return ed.setMessage(true, "{s}: {s}", .{ c.name, text });
+                            return ed.openMenu(c, r.result, cr.start);
+                        };
+                        const req = ed.request orelse return;
+                        if (req.server != c.server.id or req.id != r.id) return;
+                        ed.request = null;
+                        if (r.err) |text| return ed.setMessage(true, "{s}: {s}", .{ c.name, text });
+                        switch (req.kind) {
+                            .definition => {
+                                const loc = lsp_client.location(r.result) catch |err| return ed.lspFailed(c, err);
+                                try ed.gotoLocation(loc orelse return ed.setMessage(true, "no definition found", .{}), c.encoding);
+                            },
+                            .hover => {
+                                ed.hover = lsp_client.hoverText(ed.gpa, r.result) catch |err| return ed.lspFailed(c, err);
+                                if (ed.hover == null) try ed.setMessage(true, "no hover information", .{});
+                            },
+                        }
+                    },
+                }
+            },
+            .lsp_closed => |l| {
+                const i = ed.clientFor(l.server) orelse return;
+                const name = ed.clients.items[i].name;
+                ed.removeClient(i);
+                if (l.err) |err| return ed.setMessage(true, "{s}: {s}", .{ name, @errorName(err) });
+                try ed.setMessage(true, "{s} exited", .{name});
+            },
+        }
+    }
+
+    fn clientFor(ed: *const Editor, server: u64) ?usize {
+        for (ed.clients.items, 0..) |c, i| if (c.server.id == server) return i;
+        return null;
+    }
+
+    /// Sends a `gd` or `K` request for the symbol at the cursor, with the
+    /// changes made since the last frame ahead of it.
+    fn ask(ed: *Editor, kind: Request.Kind) Allocator.Error!void {
+        try ed.sendChanges();
+        const c = ed.docClient() orelse return ed.setMessage(true, "no language server", .{});
+        const pos = ed.buf.syncPoint(ed.cursor.pos, c.encoding);
+        const sent = switch (kind) {
+            .definition => c.definition(ed.doc_uri.?, pos),
+            .hover => c.hover(ed.doc_uri.?, pos),
+        };
+        const id = sent catch |err| return ed.lspFailed(c, err);
+        ed.request = .{ .server = c.server.id, .id = id, .kind = kind };
+    }
+
+    /// `]d` `[d`: moves to the start of the `count`th diagnostic after or
+    /// before the cursor, or the farthest there is, recording a jump.
+    fn jumpDiagnostic(ed: *Editor, next: bool, count: u32) Error!void {
+        const items = ed.diagnostics.items.items;
+        const pos = ed.cursor.pos;
+        var target: ?usize = null;
+        var left = count;
+        var i: usize = 0;
+        while (i < items.len and left > 0) : (i += 1) {
+            const d = items[if (next) i else items.len - 1 - i];
+            const ahead = if (next) d.start > pos else d.start < pos;
+            // Diagnostics that start at the same place are one stop.
+            if (!ahead or (target != null and d.start == target.?)) continue;
+            target = d.start;
+            left -= 1;
+        }
+        const t = target orelse return ed.setMessage(true, "no more diagnostics", .{});
+        try ed.buf.marks.pushJump(ed.gpa, &ed.buf.lines, pos);
+        ed.cursor.pos = try motions.clampNormal(&ed.buf, t);
+        try ed.resetWant();
+    }
+
+    /// Moves the cursor to `pos` (in `enc`) in the file at `uri`, opening
+    /// it in place of the current one if it is another.
+    fn gotoLocation(ed: *Editor, loc: lsp_client.Location, enc: @import("buffer/buffer.zig").Encoding) !void {
+        if (!std.mem.eql(u8, loc.uri, ed.doc_uri.?)) {
+            if (ed.buf.isModified()) return command_line.notSaved(ed);
+            const abs = lsp_client.uriPath(ed.gpa, loc.uri) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return ed.setMessage(true, "can't open {s}", .{loc.uri}),
+            };
+            defer ed.gpa.free(abs);
+            // Paths below the directory sif was started from are shown
+            // relative to it.
+            var rel: std.ArrayList(u8) = .empty;
+            defer rel.deinit(ed.gpa);
+            var cwd: [Io.Dir.max_path_bytes]u8 = undefined;
+            const n = try Io.Dir.cwd().realPath(ed.io, &cwd);
+            try std.fs.path.relativeAppendPosix(ed.gpa, &rel, cwd[0..n], ".", abs);
+            const path = if (std.mem.startsWith(u8, rel.items, "../")) abs else rel.items;
+            ed.open(path) catch |err| return ed.setMessage(true, "\"{s}\" {s}", .{ path, @errorName(err) });
+        } else {
+            try ed.buf.marks.pushJump(ed.gpa, &ed.buf.lines, ed.cursor.pos);
+        }
+        ed.cursor.pos = try motions.clampNormal(&ed.buf, try ed.buf.syncOffset(loc.pos, enc));
+        try ed.resetWant();
+    }
+
+    fn removeClient(ed: *Editor, i: usize) void {
+        var c = ed.clients.orderedRemove(i);
+        if (ed.doc_server == c.server.id) ed.forgetDocument();
+        c.stop();
+    }
+
+    /// Reports a failed exchange with a language server. Running out of
+    /// memory is the editor's problem, not the server's.
+    fn lspFailed(ed: *Editor, c: *const Client, err: anyerror) Allocator.Error!void {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try ed.setMessage(true, "{s}: {s}", .{ c.name, @errorName(err) });
+    }
+
+    /// The client that has the buffer open.
+    fn docClient(ed: *Editor) ?*Client {
+        const i = ed.clientFor(ed.doc_server orelse return null) orelse return null;
+        return &ed.clients.items[i];
+    }
+
+    /// The whole text as a language server sees it, final newline included.
+    fn documentText(ed: *Editor) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(ed.gpa);
+        errdefer out.deinit();
+        // An allocating writer fails only when it runs out of memory.
+        ed.buf.table.write(&out.writer) catch return error.OutOfMemory;
+        if (ed.buf.eol) out.writer.writeByte('\n') catch return error.OutOfMemory;
+        return out.toOwnedSlice();
+    }
+
+    /// Opens the buffer in its language's server, once that server is
+    /// ready. From then on the buffer records its changes for it.
+    fn openDocument(ed: *Editor) !void {
+        if (ed.doc_server != null) return;
+        const lang = ed.lang orelse return;
+        const path = ed.buf.path orelse return;
+        const c = for (ed.clients.items) |*c| {
+            if (c.lang == lang and c.state == .ready) break c;
+        } else return;
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const cwd = buf[0..try Io.Dir.cwd().realPath(ed.io, &buf)];
+        const abs = try std.fs.path.resolveAlloc(ed.gpa, &.{ cwd, path });
+        defer ed.gpa.free(abs);
+        const uri = try lsp_client.fileUri(ed.gpa, abs);
+        errdefer ed.gpa.free(uri);
+        const text = try ed.documentText();
+        defer ed.gpa.free(text);
+        c.didOpen(uri, ed.langs.infos[lang].language_id, text) catch |err| return ed.lspFailed(c, err);
+        ed.doc_server = c.server.id;
+        ed.doc_uri = uri;
+        ed.doc_version = 0;
+        ed.buf.sync = c.encoding;
+    }
+
+    /// Sends the buffer's changes since the last call to its server.
+    fn sendChanges(ed: *Editor) !void {
+        if (ed.buf.changes.items.len == 0) return;
+        defer ed.buf.clearChanges();
+        const c = ed.docClient() orelse return;
+        ed.doc_version += 1;
+        const text = if (c.sync == .full) try ed.documentText() else "";
+        defer if (c.sync == .full) ed.gpa.free(text);
+        c.didChange(ed.doc_uri.?, ed.doc_version, ed.buf.changes.items, text) catch |err| return ed.lspFailed(c, err);
+    }
+
+    /// Tells the buffer's server that the file was written.
+    pub fn documentSaved(ed: *Editor) !void {
+        try ed.sendChanges();
+        const c = ed.docClient() orelse return;
+        c.didSave(ed.doc_uri.?) catch |err| return ed.lspFailed(c, err);
+    }
+
+    /// Closes the buffer in its server, before another file replaces it.
+    fn closeDocument(ed: *Editor) !void {
+        if (ed.docClient()) |c| c.didClose(ed.doc_uri.?) catch |err| try ed.lspFailed(c, err);
+        ed.forgetDocument();
+    }
+
+    fn forgetDocument(ed: *Editor) void {
+        if (ed.doc_uri) |u| ed.gpa.free(u);
+        ed.doc_uri = null;
+        ed.doc_server = null;
+        ed.buf.sync = null;
+        ed.buf.clearChanges();
+        ed.diagnostics.clear(ed.gpa);
+    }
+
+    /// Starts the first of the language's servers that is installed, unless
+    /// one is running already or `lsp` is off.
+    pub fn startClient(ed: *Editor, lang: usize) !void {
+        if (!ed.lsp) return;
+        const q = ed.queue.?;
+        for (ed.clients.items) |c| if (c.lang == lang) return;
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const root = buf[0..try Io.Dir.cwd().realPath(ed.io, &buf)];
+        for (ed.langs.infos[lang].servers) |s| {
+            const c = Client.start(ed.gpa, ed.io, q, lang, s, root) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                error.OutOfMemory => return err,
+                else => return ed.setMessage(true, "{s}: {s}", .{ s.name, @errorName(err) }),
+            };
+            try ed.clients.append(ed.gpa, c);
+            return;
         }
     }
 
@@ -621,6 +908,9 @@ pub const Editor = struct {
                     else => return ed.setMessage(true, "{s}", .{@errorName(err)}),
                 };
             },
+            .definition => try ed.ask(.definition),
+            .hover => try ed.ask(.hover),
+            .diagnostic => |d| try ed.jumpDiagnostic(d.next, d.count),
             .set_mark => |name| ed.buf.marks.named[name - 'a'] = ed.cursor.pos,
             .jump => |j| {
                 const pos = if (j.newer)
@@ -1295,8 +1585,197 @@ pub const Editor = struct {
         try ed.resetWant();
     }
 
+    /// Opens the completion menu with a server's answer, filtered by what
+    /// was typed since the request, unless the cursor has left the word.
+    fn openMenu(ed: *Editor, c: *const Client, result: std.json.Value, start: usize) !void {
+        if (ed.mode != .insert or ed.menu != null) return;
+        if (!ed.inWord(start)) return;
+        var m = (completion.Menu.init(ed.gpa, result, start) catch |err| return ed.lspFailed(c, err)) orelse return;
+        errdefer m.deinit(ed.gpa);
+        try m.filter(ed.gpa, try ed.buf.table.slice(ed.gpa, start, ed.cursor.pos, &ed.buf.scratch));
+        if (m.shown.items.len == 0) return m.deinit(ed.gpa);
+        ed.menu = m;
+    }
+
+    /// Whether the text from `start` to the cursor, on the cursor's line,
+    /// is all word characters.
+    fn inWord(ed: *Editor, start: usize) bool {
+        const b = &ed.buf;
+        const pos = ed.cursor.pos;
+        if (pos < start or b.lineOf(start) != b.lineOf(pos)) return false;
+        return ed.wordStart(pos) <= start;
+    }
+
+    /// Where the word that ends at `pos` starts; `pos` if none does.
+    fn wordStart(ed: *Editor, pos: usize) usize {
+        const b = &ed.buf;
+        const n = b.lineOf(pos);
+        const line_start = b.lineStart(n);
+        const text = b.line(n) catch return pos;
+        var i = pos - line_start;
+        while (i > 0) {
+            const p = grapheme.prev(text, i);
+            if (!isWordAt(text, p)) break;
+            i = p;
+        }
+        return line_start + i;
+    }
+
+    pub fn closeMenu(ed: *Editor) void {
+        if (ed.menu) |*m| m.deinit(ed.gpa);
+        ed.menu = null;
+    }
+
+    /// The menu's keys. Returns whether `key` was one; any other key takes
+    /// the selected item as it stands and then does its usual job.
+    fn menuKey(ed: *Editor, key: input.Key) !bool {
+        if (key.mods.ctrl and key.code == .char) switch (key.code.char) {
+            'n', 'p' => {
+                try ed.menuMove(key.code.char == 'n');
+                return true;
+            },
+            'y' => {
+                try ed.menuAccept();
+                return true;
+            },
+            'e' => {
+                const m = &ed.menu.?;
+                if (m.selected != null) {
+                    const typed = try ed.gpa.dupe(u8, m.typed.items);
+                    defer ed.gpa.free(typed);
+                    try ed.replaceWord(typed);
+                }
+                ed.closeMenu();
+                return true;
+            },
+            else => {},
+        };
+        if (ed.menu.?.selected != null) {
+            try ed.menuAccept();
+        } else if (key.code == .enter or key.code == .esc) ed.closeMenu();
+        return false;
+    }
+
+    /// Selects the next or previous item and puts its text in place of
+    /// the word, or the typed text back when the selection reaches none.
+    fn menuMove(ed: *Editor, down: bool) !void {
+        const m = &ed.menu.?;
+        if (m.selected == null) {
+            m.typed.clearRetainingCapacity();
+            try m.typed.appendSlice(ed.gpa, try ed.buf.table.slice(ed.gpa, m.start, ed.cursor.pos, &ed.buf.scratch));
+        }
+        m.move(down);
+        const text = if (m.selectedItem()) |it| it.text else m.typed.items;
+        const text_copy = try ed.gpa.dupe(u8, text);
+        defer ed.gpa.free(text_copy);
+        try ed.replaceWord(text_copy);
+    }
+
+    /// Replaces the menu's word, up to the cursor, with `text`.
+    fn replaceWord(ed: *Editor, text: []const u8) !void {
+        const start = ed.menu.?.start;
+        try ed.buf.delete(start, ed.cursor.pos);
+        try ed.buf.insert(start, text);
+        ed.cursor.pos = start + text.len;
+        try ed.resetWant();
+    }
+
+    /// Takes the selected item, whose text is in place already: makes its
+    /// extra edits and closes the menu.
+    fn menuAccept(ed: *Editor) !void {
+        const m = &ed.menu.?;
+        const it = m.selectedItem() orelse return ed.closeMenu();
+        // `.` repeats the word as completed: the typed text deleted, the
+        // item's text pasted.
+        if (!ed.replaying) {
+            var n: usize = 0;
+            var i: usize = 0;
+            while (i < m.typed.items.len) : (n += 1) i += grapheme.next(m.typed.items, i);
+            for (0..n) |_| try ed.change_keys.append(ed.gpa, .{ .code = .backspace });
+            try ed.change_keys.append(ed.gpa, .{ .code = .{ .paste = @intCast(it.text.len) } });
+            try ed.change_paste.appendSlice(ed.gpa, it.text);
+        }
+        if (it.edits.len > 0) if (ed.docClient()) |c| {
+            // Last first, so that the earlier positions still hold.
+            const edits = try ed.gpa.dupe(completion.Edit, it.edits);
+            defer ed.gpa.free(edits);
+            std.mem.sort(completion.Edit, edits, {}, struct {
+                fn later(_: void, a: completion.Edit, b: completion.Edit) bool {
+                    return a.start.row > b.start.row or (a.start.row == b.start.row and a.start.col > b.start.col);
+                }
+            }.later);
+            for (edits) |e| {
+                const from = try ed.buf.syncOffset(e.start, c.encoding);
+                const to = @max(from, try ed.buf.syncOffset(e.end, c.encoding));
+                try ed.buf.delete(from, to);
+                try ed.buf.insert(from, e.text);
+                if (to <= ed.cursor.pos) ed.cursor.pos = ed.cursor.pos - (to - from) + e.text.len;
+            }
+        };
+        ed.closeMenu();
+    }
+
+    /// After a key in insert mode: filters the open menu by the word typed
+    /// so far, or closes it once the cursor leaves the word; asks for a new
+    /// menu when a word starts, a trigger character is typed, or `<C-n>`
+    /// is pressed without one.
+    fn complete(ed: *Editor, key: input.Key) !void {
+        if (ed.mode != .insert) return ed.closeMenu();
+        if (ed.menu) |*m| {
+            if (!ed.inWord(m.start)) return ed.closeMenu();
+            try m.filter(ed.gpa, try ed.buf.table.slice(ed.gpa, m.start, ed.cursor.pos, &ed.buf.scratch));
+            if (m.shown.items.len == 0) ed.closeMenu();
+            return;
+        }
+        if (key.code != .char or key.mods.alt or key.mods.super) return;
+        const c = ed.docClient() orelse return;
+        if (!c.completes) return;
+        const ch = key.code.char;
+        const pos = ed.cursor.pos;
+        const ws = ed.wordStart(pos);
+        const asked = key.mods.ctrl and ch == 'n';
+        const trigger: ?u8 = if (!key.mods.ctrl and ch < 0x80 and std.mem.indexOfScalar(u8, c.triggers, @intCast(ch)) != null) @intCast(ch) else null;
+        // The character typed is the word's first. Keys decode to valid
+        // code points.
+        const len: usize = std.unicode.utf8CodepointSequenceLength(ch) catch unreachable;
+        const starts = !key.mods.ctrl and motions.isWordChar(ch) and pos >= len and ws == pos - len;
+        if (!asked and trigger == null and !starts) return;
+        try ed.sendChanges();
+        const sent = c.completion(ed.doc_uri.?, ed.buf.syncPoint(pos, c.encoding), trigger);
+        const id = sent catch |err| return ed.lspFailed(c, err);
+        ed.completion_request = .{ .server = c.server.id, .id = id, .start = if (trigger != null) pos else ws };
+    }
+
+    /// After a key in insert mode: asks for signature help when one of the
+    /// server's characters for it is typed, and closes it on `)` or on
+    /// leaving insert mode.
+    fn signatureKey(ed: *Editor, key: input.Key) !void {
+        if (ed.mode != .insert) return ed.closeSignature();
+        if (key.code != .char or key.mods.ctrl or key.mods.alt or key.mods.super) return;
+        const ch = key.code.char;
+        if (ch == ')') return ed.closeSignature();
+        const c = ed.docClient() orelse return;
+        if (ch >= 0x80 or std.mem.indexOfScalar(u8, c.signature_triggers, @intCast(ch)) == null) return;
+        try ed.sendChanges();
+        const id = c.signatureHelp(ed.doc_uri.?, ed.buf.syncPoint(ed.cursor.pos, c.encoding)) catch |err| return ed.lspFailed(c, err);
+        ed.signature_request = .{ .server = c.server.id, .id = id };
+    }
+
+    fn closeSignature(ed: *Editor) void {
+        if (ed.signature) |s| s.deinit(ed.gpa);
+        ed.signature = null;
+    }
+
     fn insertKey(ed: *Editor, key: input.Key) !void {
         if (!ed.replaying) try ed.change_keys.append(ed.gpa, key);
+        if (ed.menu != null and try ed.menuKey(key)) return;
+        try ed.editInsert(key);
+        if (ed.replaying) return;
+        try ed.complete(key);
+        try ed.signatureKey(key);
+    }
+
+    fn editInsert(ed: *Editor, key: input.Key) !void {
         if (key.mods.alt or key.mods.super) return;
         if (key.mods.ctrl) {
             if (key.code != .char) return;
@@ -2622,4 +3101,61 @@ test "zig: = keeps zig fmt's layout of containers, calls and continued lines" {
     defer ed.deinit();
     try feed(&ed, "gg=G");
     try expectText(&ed, text);
+}
+
+test "completion menu: select in place, wrap to the typed text, cancel, accept, and repeat with ." {
+    var ed = try initText("x\n");
+    defer ed.deinit();
+    try feed(&ed, "ofo");
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+        \\{"items":[{"label":"foo"},{"label":"fob","insertText":"fobar"}]}
+    , .{});
+    defer parsed.deinit();
+    const start = ed.buf.lineStart(1);
+    ed.menu = (try completion.Menu.init(testing.allocator, parsed.value, start)).?;
+    try ed.menu.?.filter(testing.allocator, "fo");
+    // Equal scores: the labels decide, "fob" first.
+    try feed(&ed, "<C-n>");
+    try expectText(&ed, "x\nfobar");
+    try feed(&ed, "<C-n>");
+    try expectText(&ed, "x\nfoo");
+    try feed(&ed, "<C-n>");
+    try expectText(&ed, "x\nfo");
+    try feed(&ed, "<C-p>");
+    try expectText(&ed, "x\nfoo");
+    try feed(&ed, "<C-e>");
+    try expectText(&ed, "x\nfo");
+    try testing.expectEqual(null, ed.menu);
+
+    ed.menu = (try completion.Menu.init(testing.allocator, parsed.value, start)).?;
+    try ed.menu.?.filter(testing.allocator, "fo");
+    try feed(&ed, "<C-n><C-y>");
+    try testing.expectEqual(null, ed.menu);
+    try expectText(&ed, "x\nfobar");
+    try testing.expectEqual(start + 5, ed.cursor.pos);
+    try feed(&ed, "<esc>.");
+    try expectText(&ed, "x\nfobar\nfobar");
+}
+
+test "]d and [d jump between diagnostics, with counts, without wrapping" {
+    // One diagnostic per line: the jumplist keeps one place per line.
+    var ed = try initText("aa\nbb\ncc\ndd");
+    defer ed.deinit();
+    for ([_]usize{ 3, 3, 6, 9 }) |start| {
+        try ed.diagnostics.items.append(testing.allocator, .{ .start = start, .end = start + 2, .severity = .warning, .message = try testing.allocator.dupe(u8, "m") });
+    }
+    try feed(&ed, "]d");
+    try testing.expectEqual(@as(usize, 3), ed.cursor.pos);
+    // Two that start together are one stop.
+    try feed(&ed, "]d");
+    try testing.expectEqual(@as(usize, 6), ed.cursor.pos);
+    try feed(&ed, "5]d");
+    try testing.expectEqual(@as(usize, 9), ed.cursor.pos);
+    try feed(&ed, "]d");
+    try testing.expectEqual(@as(usize, 9), ed.cursor.pos);
+    try testing.expectEqualStrings("no more diagnostics", ed.message.items);
+    try feed(&ed, "2[d");
+    try testing.expectEqual(@as(usize, 3), ed.cursor.pos);
+    try feed(&ed, "<C-o>");
+    try testing.expectEqual(@as(usize, 9), ed.cursor.pos);
 }

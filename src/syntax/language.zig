@@ -38,6 +38,17 @@ pub const Info = struct {
     /// `injection-regex`, matched against the whole name an injection gives.
     injection: ?*c.regex_t,
     indent: Indent,
+    /// `language-servers`, in order of preference.
+    servers: []const Server,
+    /// `language-id`, the name servers know the language by: `name` if unset.
+    language_id: []const u8,
+};
+
+/// A `[language-server]` entry of languages.toml.
+pub const Server = struct {
+    name: []const u8,
+    command: []const u8,
+    args: []const []const u8,
 };
 
 pub const Indent = struct {
@@ -77,16 +88,17 @@ pub const Languages = struct {
         const arena = ls.arena.?.allocator();
         var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
         var entries: std.ArrayList(*toml.Table) = .empty;
+        var servers: toml.Table = .empty;
         for (runtime) |dir| {
             const path = try std.fmt.bufPrint(&path_buf, "{s}/languages.toml", .{dir});
-            if (try readLanguages(arena, io, path, &entries, diag)) break;
+            if (try readLanguages(arena, io, path, &entries, &servers, diag)) break;
         }
         if (config_dir) |dir| {
             const path = try std.fmt.bufPrint(&path_buf, "{s}/languages.toml", .{dir});
-            _ = try readLanguages(arena, io, path, &entries, diag);
+            _ = try readLanguages(arena, io, path, &entries, &servers, diag);
         }
         const infos = try arena.alloc(Info, entries.items.len);
-        for (infos, entries.items) |*info, t| info.* = try ls.parseInfo(arena, t);
+        for (infos, entries.items) |*info, t| info.* = try ls.parseInfo(arena, t, &servers);
         ls.infos = infos;
         ls.loaded = try arena.alloc(State, infos.len);
         @memset(ls.loaded, .unloaded);
@@ -109,7 +121,7 @@ pub const Languages = struct {
         gpa.destroy(l);
     }
 
-    fn parseInfo(ls: *Languages, arena: Allocator, t: *const toml.Table) !Info {
+    fn parseInfo(ls: *Languages, arena: Allocator, t: *const toml.Table, servers: *const toml.Table) !Info {
         const name = try string(t.get("name") orelse return error.LanguageWithoutName);
         var info: Info = .{
             .name = name,
@@ -118,7 +130,29 @@ pub const Languages = struct {
             .globs = &.{},
             .injection = null,
             .indent = .{},
+            .servers = &.{},
+            .language_id = if (t.get("language-id")) |id| try string(id) else name,
         };
+        if (t.get("language-servers")) |names| {
+            if (names != .array) return error.InvalidLanguages;
+            const list = try arena.alloc(Server, names.array.items.len);
+            for (list, names.array.items) |*s, n| {
+                const server_name = try string(n);
+                const def = servers.get(server_name) orelse return error.UnknownLanguageServer;
+                if (def != .table) return error.InvalidLanguages;
+                var args: std.ArrayList([]const u8) = .empty;
+                if (def.table.get("args")) |a| {
+                    if (a != .array) return error.InvalidLanguages;
+                    for (a.array.items) |arg| try args.append(arena, try string(arg));
+                }
+                s.* = .{
+                    .name = server_name,
+                    .command = try string(def.table.get("command") orelse return error.InvalidLanguages),
+                    .args = args.items,
+                };
+            }
+            info.servers = list;
+        }
         if (t.get("file-types")) |ft| {
             if (ft != .array) return error.InvalidLanguages;
             var types: std.ArrayList([]const u8) = .empty;
@@ -286,9 +320,10 @@ pub const Languages = struct {
 };
 
 /// Appends the `[[language]]` tables of the file at `path` to `entries`,
-/// merging one whose name is already there into it. False if there is no
-/// such file.
-fn readLanguages(arena: Allocator, io: Io, path: []const u8, entries: *std.ArrayList(*toml.Table), diag: *Diagnostic) !bool {
+/// merging one whose name is already there into it, and its
+/// `[language-server]` entries to `servers` the same way. False if there is
+/// no such file.
+fn readLanguages(arena: Allocator, io: Io, path: []const u8, entries: *std.ArrayList(*toml.Table), servers: *toml.Table, diag: *Diagnostic) !bool {
     const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 22)) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
@@ -299,6 +334,18 @@ fn readLanguages(arena: Allocator, io: Io, path: []const u8, entries: *std.Array
         diag.line = tdiag.line;
         return err;
     };
+    if (doc.root.get("language-server")) |table| {
+        if (table != .table) return error.InvalidLanguages;
+        for (table.table.keys(), table.table.values()) |name, v| {
+            if (v != .table) return error.InvalidLanguages;
+            const entry = try servers.getOrPut(arena, name);
+            if (!entry.found_existing or entry.value_ptr.* != .table) {
+                entry.value_ptr.* = v;
+                continue;
+            }
+            for (v.table.keys(), v.table.values()) |k, x| try entry.value_ptr.table.put(arena, k, x);
+        }
+    }
     const list = doc.root.get("language") orelse return true;
     if (list != .array) return error.InvalidLanguages;
     for (list.array.items) |item| {
@@ -611,6 +658,9 @@ test "languages.toml: file types, globs, injection names and user overrides" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "languages.toml", .data =
+        \\[language-server]
+        \\nil = { command = "nil", args = ["--verbose"] }
+        \\
         \\[[language]]
         \\name = "zig"
         \\indent = { tab-width = 8, unit = "\t" }
@@ -637,6 +687,14 @@ test "languages.toml: file types, globs, injection names and user overrides" {
     // The override keeps the keys it does not set.
     try testing.expectEqual(@as(usize, 2), zig.file_types.len);
     try testing.expectEqualStrings("    ", ls.infos[ls.forPath("a.rs").?].indent.unit);
+    // Server commands come from [language-server]; the user's override wins.
+    const nix = ls.infos[ls.forPath("a.nix").?].servers;
+    try testing.expectEqual(@as(usize, 2), nix.len);
+    try testing.expectEqualStrings("nixd", nix[1].command);
+    try testing.expectEqualStrings("nil", nix[0].command);
+    try testing.expectEqualStrings("--verbose", nix[0].args[0]);
+    const toml_servers = ls.infos[ls.forPath("a.toml").?].servers;
+    try testing.expectEqualStrings("stdio", toml_servers[0].args[1]);
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -680,6 +738,21 @@ test "every curated language loads, and its queries compile against its grammar"
             c.ts_query_delete(q);
         }
     }
+}
+
+test "languages.toml: a language server without a [language-server] entry is an error" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "languages.toml", .data =
+        \\[[language]]
+        \\name = "zig"
+        \\language-servers = ["nope"]
+        \\
+    });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    var diag: Diagnostic = .{};
+    try testing.expectError(error.UnknownLanguageServer, Languages.init(testing.allocator, testing.io, &.{"runtime"}, dir, &diag));
 }
 
 test "regexes translate Rust classes to POSIX" {

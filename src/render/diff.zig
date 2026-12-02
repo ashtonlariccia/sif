@@ -53,10 +53,13 @@ fn writeStyle(out: *std.Io.Writer, style: Style) !void {
     if (a.bold) try out.writeAll(";1");
     if (a.dim) try out.writeAll(";2");
     if (a.italic) try out.writeAll(";3");
-    if (a.underline) try out.writeAll(";4");
+    if (a.curl) {
+        try out.writeAll(";4:3");
+    } else if (a.underline) try out.writeAll(";4");
     if (a.reverse) try out.writeAll(";7");
     try writeColor(out, 38, style.fg);
     try writeColor(out, 48, style.bg);
+    try writeColor(out, 58, style.ul);
     try out.writeAll("m");
 }
 
@@ -119,4 +122,15 @@ test "full redraw writes every cell" {
             "\x1b[0m",
         s,
     );
+}
+
+test "curly underlines with their own color" {
+    var a = try Grid.init(testing.allocator, 1, 1);
+    defer a.deinit();
+    var b = try Grid.init(testing.allocator, 1, 1);
+    defer b.deinit();
+    _ = try b.print(0, 0, 1, "x", .{ .ul = .{ .rgb = 0xff0000 }, .attrs = .{ .underline = true, .curl = true } });
+    const s = try render(&a, &b, false);
+    defer testing.allocator.free(s);
+    try testing.expectEqualStrings("\x1b[1;1H\x1b[0;4:3;58;2;255;0;0mx\x1b[0m", s);
 }
