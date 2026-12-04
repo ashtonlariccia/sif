@@ -79,9 +79,11 @@ The main thread sends work to a worker as a message, never as a shared pointer. 
 - Grammars are shared objects loaded with `dlopen` (`tree_sitter_<lang>` symbol). Queries are Helix's `highlights.scm`, `textobjects.scm`, `indents.scm` and `injections.scm`.
 - **Runtime lookup**, first match wins:
   1. `$SIF_RUNTIME`
-  2. `~/.config/sif/runtime` (user-added grammars and queries)
+  2. `$XDG_DATA_HOME/sif/runtime` (default `~/.local/share/sif/runtime`): user-added grammars and queries. It is data, not config, so it stays writable when NixOS manages the config directory.
   3. `<exe dir>/../share/sif/runtime` (the system install from `nix build` / NixOS)
   `zig build` installs `runtime/` (grammars included) to `zig-out/share/sif/runtime`, so development builds find it the same way.
+- **languages.toml** is read from every runtime directory, from the last to the first, then from the config directory (§7). Each file's keys replace those of the entry with the same name, and new names add languages. A broken languages.toml is reported in the message line, and sif starts with no languages.
+- **Writing a language:** build its grammar with the `tree-sitter` CLI (`tree-sitter build -o ~/.local/share/sif/runtime/grammars/<name>.so`), put its queries in `queries/<name>/` there, and add a `[[language]]` entry to a languages.toml there. `:e` with no file name re-reads every languages.toml, unloads every grammar and query, stops the language servers and reopens the file, so a rebuilt grammar or an edited query shows without restarting. A languages.toml that fails to read leaves everything as it was. A query that fails to compile is reported with the text where it fails.
 - **Curated grammars:** the Nix package installs only the languages on the list below, built by nixpkgs at the revisions Helix pins (`helix.tree-sitter-grammars`), so they match both libtree-sitter and the Helix queries. The latest grammars rename nodes the queries use. To add a language, add it to the list in `flake.nix`.
   - Initial list (Ashton to edit): zig, rust, c, cpp, nix, bash, python, json, toml, yaml, markdown, lua, go, javascript, typescript, html, css, sql.
 - **Highlighting** keeps the full syntax tree for the whole file and runs the highlight query only on the visible byte range. A jump of any size (`G`, `gg`, `/`, go-to-definition) therefore re-runs one query on about one screen of text, so there's no added delay. Edits re-parse incrementally.
@@ -102,7 +104,7 @@ The main thread sends work to a worker as a message, never as a shared pointer. 
 - **Where:** the config directory is the first that exists of `$XDG_CONFIG_HOME/sif` (or `~/.config/sif`) and `/etc/sif`. On NixOS, a module puts the config in `/etc/sif` and links `~/.config/sif` and `/root/.config/sif` to it.
 - **config.toml**, with Helix's key names: `theme` (default `catppuccin_mocha`), `[editor] line-number` (`relative` or `absolute`) and `cursorline`, `[editor.cursor-shape] normal`, `insert` and `select` (`block`, `bar`, `underline`, `hidden`). Unknown keys and bad values are reported in the message line, and the defaults stay.
 - **Themes** are Helix theme files (`inherits`, `[palette]`, scopes), looked up in `<config dir>/themes/`, then `runtime/themes/`. The UI uses the `ui.*` scopes. Line numbers, the statusline and the message line are bold; the file's text is styled by the theme alone. A block cursor is drawn into its cell with `ui.cursor.primary.<mode>`; a bar or underline cursor is the terminal's, colored with that scope's `bg` (OSC 12).
-- **languages.toml** in the config directory changes or adds languages: its keys replace those of the runtime entry with the same name. `indent` (`tab-width`, `unit`) drives `> < =` and auto-indent. Tabs are still drawn 4 columns wide everywhere.
+- **languages.toml** in the config directory changes or adds languages after the runtime's (§5). `indent` (`tab-width`, `unit`) drives `> < =` and auto-indent. Tabs are still drawn 4 columns wide everywhere.
 - **Clipboard:** Ctrl+Shift+C copies the visual selection, or the cursor's line, to the system clipboard (OSC 52); the registers are separate. Ctrl+Shift+V is the terminal's paste, taken as bracketed paste and inserted as is.
 
 ## Milestones

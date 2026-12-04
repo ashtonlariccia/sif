@@ -70,6 +70,7 @@ The list below is a starting draft of common vim commands, all unchecked. Check 
 
 ## Command line
 - [x] `:w :q :wq :x :q! :e {file}`
+- [x] `:e` with no file name: reopen the file, reloading languages.toml, grammars and queries
 - [x] `:{n}` (goto line)
 - [x] `:s` / `:%s` substitute (literal pattern, `g` flag)
 - [x] `:noh`

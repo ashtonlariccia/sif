@@ -43,6 +43,7 @@ pub fn run(ed: *Editor, line: []const u8) !void {
         if (ed.buf.isModified()) return notSaved(ed);
         const path = if (arg.len > 0) arg else ed.buf.path orelse
             return ed.setMessage(true, "E32: No file name", .{});
+        if (arg.len == 0 and !try ed.reloadLanguages()) return;
         // `path` may point into the buffer being replaced.
         const owned = try ed.gpa.dupe(u8, path);
         defer ed.gpa.free(owned);
@@ -267,6 +268,45 @@ test "write and edit" {
 
     var out: [16]u8 = undefined;
     try testing.expectEqualStrings("one!\n", try tmp.dir.readFile(io, "a.txt", &out));
+}
+
+test ":e reloads languages.toml and grammars" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.mn", .data = "const x = 1;\n" });
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const a = try std.fs.path.join(testing.allocator, &.{ dir, "a.mn" });
+    defer testing.allocator.free(a);
+    var cfg = @import("../config/config.zig").default;
+    cfg.dir = dir;
+    const language = @import("../syntax/language.zig");
+    var diag: language.Diagnostic = .{};
+    const langs = try language.Languages.init(testing.allocator, io, &.{"runtime"}, dir, &diag);
+
+    var ed = try Editor.init(testing.allocator, io, a, &cfg, langs, null);
+    defer ed.deinit();
+    try testing.expect(ed.syntax == null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "languages.toml", .data =
+        \\[[language]]
+        \\name = "mine"
+        \\grammar = "zig"
+        \\file-types = ["mn"]
+        \\
+    });
+    try run(&ed, "e");
+    try testing.expect(!ed.message_is_error);
+    try testing.expectEqualStrings("mine", ed.langs.infos[ed.lang.?].name);
+    try testing.expect(ed.syntax != null);
+
+    // A broken languages.toml leaves the loaded languages alone.
+    try tmp.dir.writeFile(io, .{ .sub_path = "languages.toml", .data = "[[language]\n" });
+    try run(&ed, "e");
+    try testing.expect(ed.message_is_error);
+    try testing.expect(std.mem.endsWith(u8, ed.message.items, "languages.toml:1: TomlSyntax"));
+    try testing.expect(ed.syntax != null);
 }
 
 fn textOf(ed: *Editor) ![]u8 {

@@ -424,6 +424,69 @@ pub const Editor = struct {
         try ed.loadSyntax();
     }
 
+    /// For `:e` with no file name: re-reads languages.toml and unloads every
+    /// grammar, query and language server, so that reopening the file loads
+    /// them again. A languages.toml that fails to read is reported, and
+    /// false returned with nothing changed.
+    pub fn reloadLanguages(ed: *Editor) !bool {
+        var diag: language.Diagnostic = .{};
+        var ls = language.Languages.init(ed.gpa, ed.io, ed.langs.runtime, ed.config.dir, &diag) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => {
+                try ed.setMessage(true, "{s}:{d}: {s}", .{ diag.path(), diag.line, @errorName(err) });
+                return false;
+            },
+        };
+        ls.queue = ed.queue;
+        ls.theme = ed.langs.theme;
+        try ed.closeDocument();
+        for (ed.clients.items) |*c| c.stop();
+        ed.clients.clearRetainingCapacity();
+        if (ed.syntax) |*s| s.deinit();
+        ed.syntax = null;
+        ed.waiting_lang = null;
+        ed.lang = null;
+        // Trees of finished parses point into the old grammars, so they go
+        // before the grammars are unloaded. Load results arrive until the
+        // old languages' deinit has joined their jobs.
+        ed.dropQueued(.parsed);
+        ed.langs.deinit(ed.gpa);
+        ed.dropQueued(.loaded);
+        ed.langs = ls;
+        return true;
+    }
+
+    /// Frees and removes the queued messages of one kind.
+    fn dropQueued(ed: *Editor, kind: std.meta.Tag(loop.Message)) void {
+        const q = ed.queue orelse return;
+        q.mutex.lockUncancelable(q.io);
+        defer q.mutex.unlock(q.io);
+        var i: usize = 0;
+        while (i < q.items.items.len) {
+            const m = q.items.items[i];
+            if (m != kind) {
+                i += 1;
+                continue;
+            }
+            switch (m) {
+                .parsed => |p| syntax.deleteTree(p.tree),
+                .loaded => |l| if (l.result catch null) |lang| language.Languages.discard(ed.gpa, lang),
+                else => unreachable,
+            }
+            _ = q.items.orderedRemove(i);
+        }
+    }
+
+    /// Reports a query that failed to compile, with the text where it fails.
+    fn queryFailed(ed: *Editor, lang: []const u8, err: anyerror, failure: language.QueryFailure) !void {
+        var source: std.ArrayList(u8) = .empty;
+        defer source.deinit(ed.gpa);
+        _ = try language.Languages.readQuery(ed.langs.runtime, ed.gpa, ed.io, lang, @tagName(failure.kind), &source);
+        const rest = source.items[@min(failure.offset, source.items.len)..];
+        const line = rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len];
+        try ed.setMessage(true, "{s} {s}.scm: {s} at \"{s}\"", .{ lang, @tagName(failure.kind), @errorName(err), line });
+    }
+
     /// Parses the buffer if its file type has a grammar. A grammar or query
     /// that fails to load is reported, and the text is shown unhighlighted.
     fn loadSyntax(ed: *Editor) !void {
@@ -467,6 +530,7 @@ pub const Editor = struct {
                 const name = ed.langs.infos[l.index].name;
                 const lang = ed.langs.finish(l.index, l.result) catch |err| switch (err) {
                     error.OutOfMemory => return err,
+                    error.QuerySyntax, error.QueryNodeType, error.QueryField, error.QueryCapture, error.QueryStructure, error.QueryLanguage => return ed.queryFailed(name, err, l.failure),
                     else => return ed.setMessage(true, "{s}: {s}", .{ name, @errorName(err) }),
                 };
                 if (ed.waiting_lang == l.index) {

@@ -28,9 +28,9 @@ pub fn main(init: std.process.Init) !void {
     const langs = language.Languages.init(init.gpa, init.io, runtime, cfg.dir, &ldiag) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => blk: {
-            // The user's languages.toml is wrong: report it and use the runtime's.
-            try errors.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: {s}", .{ ldiag.path, ldiag.line, @errorName(err) }));
-            break :blk try language.Languages.init(init.gpa, init.io, runtime, null, &ldiag);
+            // Fixing it and running `:e` loads the languages.
+            try errors.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}: {s}", .{ ldiag.path(), ldiag.line, @errorName(err) }));
+            break :blk language.Languages{ .runtime = runtime };
         },
     };
     var queue = try loop.Queue.init(init.io);
@@ -69,7 +69,11 @@ fn configDirs(arena: std.mem.Allocator, env: *const std.process.Environ.Map) ![]
 fn runtimeDirs(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) ![]const []const u8 {
     var dirs: std.ArrayList([]const u8) = .empty;
     if (env.get("SIF_RUNTIME")) |d| try dirs.append(arena, d);
-    if (env.get("HOME")) |home| try dirs.append(arena, try std.fs.path.join(arena, &.{ home, ".config/sif/runtime" }));
+    if (env.get("XDG_DATA_HOME")) |x| {
+        try dirs.append(arena, try std.fs.path.join(arena, &.{ x, "sif/runtime" }));
+    } else if (env.get("HOME")) |home| {
+        try dirs.append(arena, try std.fs.path.join(arena, &.{ home, ".local/share/sif/runtime" }));
+    }
     const exe = try std.process.executablePathAlloc(io, arena);
     try dirs.append(arena, try std.fs.path.join(arena, &.{ std.fs.path.dirname(exe).?, "../share/sif/runtime" }));
     return dirs.items;

@@ -11,7 +11,8 @@ const Editor = @import("editor.zig").Editor;
 const defaults = @import("defaults.zig");
 
 const c = @import("c");
-const Language = @import("syntax/language.zig").Language;
+const language = @import("syntax/language.zig");
+const Language = language.Language;
 const Results = @import("picker/picker.zig").Results;
 
 const sync_begin = "\x1b[?2026h\x1b[?25l";
@@ -22,7 +23,8 @@ pub const Message = union(enum) {
     /// A first parse finished; `tree` is null if it was cancelled.
     parsed: struct { id: u64, tree: ?*c.TSTree },
     /// A language finished loading: null if its grammar is not installed.
-    loaded: struct { index: usize, result: anyerror!?*Language },
+    /// `failure` says where a query that failed to compile went wrong.
+    loaded: struct { index: usize, result: anyerror!?*Language, failure: language.QueryFailure },
     /// File picker matches; the receiver frees them.
     picked: *Results,
     /// A message from a language server; the receiver frees it.

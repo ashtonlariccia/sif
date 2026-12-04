@@ -58,7 +58,19 @@ pub const Indent = struct {
 };
 
 /// Where languages.toml is wrong: the file and, for a syntax error, its line.
-pub const Diagnostic = struct { path: []const u8 = "", line: usize = 0 };
+/// It holds a copy of the path because `Languages.init` frees its own.
+pub const Diagnostic = struct {
+    buf: [Io.Dir.max_path_bytes]u8 = undefined,
+    len: usize = 0,
+    line: usize = 0,
+
+    pub fn path(d: *const Diagnostic) []const u8 {
+        return d.buf[0..d.len];
+    }
+};
+
+/// Which query failed to compile, and where in its source.
+pub const QueryFailure = struct { kind: Kind = .highlights, offset: u32 = 0 };
 
 /// Every language in languages.toml, each loaded on first use.
 pub const Languages = struct {
@@ -79,9 +91,9 @@ pub const Languages = struct {
 
     pub const Lookup = union(enum) { ready: *Language, loading, missing };
 
-    /// Reads languages.toml from the first runtime directory that has it.
-    /// A languages.toml in `config_dir` then changes or adds languages: its
-    /// keys replace those of the language with the same name.
+    /// Reads languages.toml from each runtime directory, the last first,
+    /// then from `config_dir`. Each file's keys replace those of the
+    /// language with the same name, and new names add languages.
     pub fn init(gpa: Allocator, io: Io, runtime: []const []const u8, config_dir: ?[]const u8, diag: *Diagnostic) !Languages {
         var ls: Languages = .{ .runtime = runtime, .arena = .init(gpa) };
         errdefer ls.deinit(gpa);
@@ -89,9 +101,11 @@ pub const Languages = struct {
         var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
         var entries: std.ArrayList(*toml.Table) = .empty;
         var servers: toml.Table = .empty;
-        for (runtime) |dir| {
-            const path = try std.fmt.bufPrint(&path_buf, "{s}/languages.toml", .{dir});
-            if (try readLanguages(arena, io, path, &entries, &servers, diag)) break;
+        var i = runtime.len;
+        while (i > 0) {
+            i -= 1;
+            const path = try std.fmt.bufPrint(&path_buf, "{s}/languages.toml", .{runtime[i]});
+            _ = try readLanguages(arena, io, path, &entries, &servers, diag);
         }
         if (config_dir) |dir| {
             const path = try std.fmt.bufPrint(&path_buf, "{s}/languages.toml", .{dir});
@@ -223,7 +237,8 @@ pub const Languages = struct {
             ls.loaded[index] = .{ .loading = try std.Thread.spawn(.{}, loadJob, .{ ls.runtime, gpa, io, index, &ls.infos[index], q }) };
             return .loading;
         }
-        const l = try load(ls.runtime, gpa, io, &ls.infos[index]);
+        var failure: QueryFailure = .{};
+        const l = try load(ls.runtime, gpa, io, &ls.infos[index], &failure);
         ls.loaded[index] = if (l) |p| .{ .ok = p } else .missing;
         if (l) |p| ls.style(p);
         return if (l) |p| .{ .ready = p } else .missing;
@@ -248,12 +263,14 @@ pub const Languages = struct {
     }
 
     fn loadJob(runtime: []const []const u8, gpa: Allocator, io: Io, index: usize, info: *const Info, q: *Queue) void {
-        q.post(.{ .loaded = .{ .index = index, .result = load(runtime, gpa, io, info) } });
+        var failure: QueryFailure = .{};
+        const result = load(runtime, gpa, io, info, &failure);
+        q.post(.{ .loaded = .{ .index = index, .result = result, .failure = failure } });
     }
 
     /// Runs on load jobs, so it reads only its arguments; `runtime` and the
     /// infos are never written after startup.
-    fn load(runtime: []const []const u8, gpa: Allocator, io: Io, info: *const Info) anyerror!?*Language {
+    fn load(runtime: []const []const u8, gpa: Allocator, io: Io, info: *const Info, failure: *QueryFailure) anyerror!?*Language {
         var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const path = for (runtime) |dir| {
             const p = try std.fmt.bufPrint(&path_buf, "{s}/grammars/{s}.so", .{ dir, info.grammar });
@@ -275,20 +292,20 @@ pub const Languages = struct {
         const l = try gpa.create(Language);
         errdefer gpa.destroy(l);
         l.* = .{ .info = info, .lib = lib, .ts = ts, .highlights = null, .injections = null, .indents = null };
-        l.highlights = try loadQuery(runtime, gpa, io, l, .highlights);
+        l.highlights = try loadQuery(runtime, gpa, io, l, .highlights, failure);
         errdefer if (l.highlights) |*q| q.deinit();
-        l.injections = try loadQuery(runtime, gpa, io, l, .injections);
+        l.injections = try loadQuery(runtime, gpa, io, l, .injections, failure);
         errdefer if (l.injections) |*q| q.deinit();
-        l.indents = try loadQuery(runtime, gpa, io, l, .indents);
+        l.indents = try loadQuery(runtime, gpa, io, l, .indents, failure);
         return l;
     }
 
-    fn loadQuery(runtime: []const []const u8, gpa: Allocator, io: Io, l: *const Language, kind: Kind) !?Query {
+    fn loadQuery(runtime: []const []const u8, gpa: Allocator, io: Io, l: *const Language, kind: Kind, failure: *QueryFailure) !?Query {
         var source: std.ArrayList(u8) = .empty;
         defer source.deinit(gpa);
         if (!try readQuery(runtime, gpa, io, l.info.name, @tagName(kind), &source)) return null;
-        var err_offset: u32 = 0;
-        return try Query.init(gpa, l.ts, source.items, kind, &err_offset);
+        failure.* = .{ .kind = kind };
+        return try Query.init(gpa, l.ts, source.items, kind, &failure.offset);
     }
 
     /// Appends runtime/queries/<lang>/<kind>.scm to `out`, with each
@@ -328,7 +345,8 @@ fn readLanguages(arena: Allocator, io: Io, path: []const u8, entries: *std.Array
         error.FileNotFound => return false,
         else => return err,
     };
-    diag.* = .{ .path = path };
+    diag.* = .{ .len = path.len };
+    @memcpy(diag.buf[0..path.len], path);
     var tdiag: toml.Diagnostic = .{};
     const doc = toml.parse(arena, text, &tdiag) catch |err| {
         diag.line = tdiag.line;
@@ -738,6 +756,55 @@ test "every curated language loads, and its queries compile against its grammar"
             c.ts_query_delete(q);
         }
     }
+}
+
+test "languages.toml: an earlier runtime directory adds to a later one" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "languages.toml", .data =
+        \\[[language]]
+        \\name = "mine"
+        \\file-types = ["mn"]
+        \\
+    });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    var diag: Diagnostic = .{};
+    var ls = try Languages.init(testing.allocator, testing.io, &.{ dir, "runtime" }, null, &diag);
+    defer ls.deinit(testing.allocator);
+    try testing.expectEqualStrings("mine", nameOf(&ls, ls.forPath("a.mn")));
+    try testing.expectEqualStrings("zig", nameOf(&ls, ls.forPath("a.zig")));
+}
+
+test "languages.toml: the diagnostic keeps the broken file's path" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "languages.toml", .data = "[[language]\n" });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    var diag: Diagnostic = .{};
+    try testing.expectError(error.TomlSyntax, Languages.init(testing.allocator, testing.io, &.{"runtime"}, dir, &diag));
+    const want = try std.fs.path.join(testing.allocator, &.{ dir, "languages.toml" });
+    defer testing.allocator.free(want);
+    try testing.expectEqualStrings(want, diag.path());
+    try testing.expectEqual(@as(usize, 1), diag.line);
+}
+
+test "a query that fails to compile says where" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "queries/zig");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "queries/zig/highlights.scm", .data = "(identifier) @variable\n(no_such_node) @keyword\n" });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    var diag: Diagnostic = .{};
+    var ls = try Languages.init(testing.allocator, testing.io, &.{ dir, "runtime" }, null, &diag);
+    defer ls.deinit(testing.allocator);
+    var failure: QueryFailure = .{};
+    const info = &ls.infos[ls.forPath("a.zig").?];
+    try testing.expectError(error.QueryNodeType, Languages.load(ls.runtime, testing.allocator, testing.io, info, &failure));
+    try testing.expectEqual(Kind.highlights, failure.kind);
+    try testing.expectEqual(@as(u32, 24), failure.offset);
 }
 
 test "languages.toml: a language server without a [language-server] entry is an error" {
