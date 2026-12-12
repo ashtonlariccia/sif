@@ -14,7 +14,7 @@
       grammarNames = [
         "zig" "rust" "c" "cpp" "nix" "bash" "python" "json" "toml" "yaml"
         "markdown" "markdown-inline" "lua" "go" "javascript" "typescript"
-        "html" "css" "sql"
+        "html" "css" "sql" "kdl" "ini" "ghostty"
       ];
       grammars = pkgs.runCommand "sif-grammars" { } (pkgs.lib.concatMapStringsSep "\n" (n:
         let g = pkgs.helix.tree-sitter-grammars."tree-sitter-${n}";

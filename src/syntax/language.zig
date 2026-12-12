@@ -204,8 +204,18 @@ pub const Languages = struct {
         }
         for (ls.infos, 0..) |l, i| {
             for (l.globs) |g| {
-                const subject = if (std.mem.indexOfScalar(u8, g, '/') == null) base else path;
-                if (globMatch(g, subject)) return i;
+                if (std.mem.indexOfScalar(u8, g, '/') == null) {
+                    if (globMatch(g, base)) return i;
+                    continue;
+                }
+                // Like Helix, a relative glob matches the path from any
+                // directory on: `ghostty/config` matches ~/.config/ghostty/config.
+                var start: usize = 0;
+                while (true) {
+                    if (globMatch(g, path[start..])) return i;
+                    if (g[0] == '/') break;
+                    start = 1 + (std.mem.indexOfScalarPos(u8, path, start, '/') orelse break);
+                }
             }
         }
         return null;
@@ -699,6 +709,11 @@ test "languages.toml: file types, globs, injection names and user overrides" {
     try testing.expectEqualStrings("markdown", nameOf(&ls, ls.forPath("a/PULLREQ_EDITMSG")));
     try testing.expectEqualStrings("mine", nameOf(&ls, ls.forPath("Minefile.lock")));
     try testing.expectEqual(@as(?usize, null), ls.forPath("Makefile"));
+    try testing.expectEqualStrings("ghostty", nameOf(&ls, ls.forPath("/home/u/.config/ghostty/config")));
+    try testing.expectEqualStrings("ghostty", nameOf(&ls, ls.forPath("ghostty/config")));
+    try testing.expectEqual(@as(?usize, null), ls.forPath("/home/u/notghostty/config"));
+    try testing.expectEqualStrings("kdl", nameOf(&ls, ls.forPath("niri/config.kdl")));
+    try testing.expectEqualStrings("jsonc", nameOf(&ls, ls.forPath("waybar/config.jsonc")));
     const zig = ls.infos[ls.forPath("a.zig").?];
     try testing.expectEqualStrings("\t", zig.indent.unit);
     try testing.expectEqual(@as(u8, 8), zig.indent.tab_width);
@@ -730,7 +745,7 @@ test "every curated language loads, and its queries compile against its grammar"
     var diag: Diagnostic = .{};
     var ls = try Languages.init(gpa, testing.io, &.{"runtime"}, null, &diag);
     defer ls.deinit(gpa);
-    try testing.expectEqual(@as(usize, 19), ls.infos.len);
+    try testing.expectEqual(@as(usize, 23), ls.infos.len);
     for (ls.infos, 0..) |info, i| {
         const l = switch (try ls.get(gpa, testing.io, i)) {
             .ready => |l| l,
