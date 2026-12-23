@@ -61,6 +61,8 @@ pub const Ui = struct {
     statusline_select: Style = .{},
     /// Control characters and other stand-ins (`ui.virtual`).
     virtual: Style = .{ .attrs = .{ .dim = true } },
+    /// The column `<Space>|` marks (`ui.virtual.ruler`).
+    ruler: Style = .{ .attrs = .{ .reverse = true } },
     /// The picker: its border (`ui.window`), selected row (`ui.text.focus`),
     /// counts (`ui.text.inactive`), matched characters (`special`) and
     /// directories (`ui.text.directory`).
@@ -100,6 +102,7 @@ pub const Ui = struct {
             .statusline_insert = t.resolve("ui.statusline.insert", d.statusline_insert),
             .statusline_select = t.resolve("ui.statusline.select", d.statusline_select),
             .virtual = t.resolve("ui.virtual", d.virtual),
+            .ruler = t.resolve("ui.virtual.ruler", d.ruler),
             .window = t.resolve("ui.window", d.window),
             .text_focus = t.resolve("ui.text.focus", d.text_focus),
             .text_inactive = t.resolve("ui.text.inactive", d.text_inactive),

@@ -24,6 +24,9 @@ const Diagnostic = @import("../lsp/diagnostics.zig").Diagnostic;
 /// Columns between the end of a line's text and its diagnostic message.
 const lens_gap = 2;
 
+/// The display column `<Space>|` marks, 0-based: the 80th.
+const ruler_col = 79;
+
 /// Where the terminal cursor goes. A block cursor is drawn into its cell
 /// instead, and the terminal cursor hidden.
 pub const Cursor = struct {
@@ -132,6 +135,14 @@ pub fn draw(ed: *Editor, g: *Grid, arena: std.mem.Allocator) !Cursor {
             const x = gutter + (grapheme.columnOf(text, text.len, tab_width) -| ed.left) + lens_gap;
             const message = d.message[0 .. std.mem.indexOfScalar(u8, d.message, '\n') orelse d.message.len];
             if (x < g.width) _ = try g.print(@intCast(x), y, g.width, message, patch(line_base, ui.severity[@backingInt(d.severity)]));
+        }
+    }
+
+    if (ed.ruler and ruler_col >= ed.left and ruler_col < ed.left + text_w) {
+        const x: u16 = @intCast(gutter + ruler_col - ed.left);
+        for (0..text_h) |y| {
+            const cell = g.at(x, @intCast(y));
+            cell.style = patch(cell.style, ui.ruler);
         }
     }
 
@@ -347,6 +358,33 @@ test "scrolls horizontally" {
     try testing.expectEqual(@as(usize, 13), ed.left);
     try testing.expectEqualStrings("  1 nopqrstu", rowText(&g, 0, &row));
     try testing.expectEqual(Cursor{ .x = 11, .y = 0, .shape = .hidden }, cur);
+}
+
+test "ruler: column 80 from top to bottom, scrolled with the text" {
+    var ed: Editor = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .buf = try Buffer.initBytes(testing.allocator, &@as([100]u8, @splat('x'))),
+    };
+    defer ed.deinit();
+    var g = try Grid.init(testing.allocator, 90, 5);
+    defer g.deinit();
+    _ = try draw(&ed, &g, testing.allocator);
+    for (0..3) |y| try testing.expect(!g.at(4 + 79, @intCast(y)).style.attrs.reverse);
+
+    ed.ruler = true;
+    g.clear();
+    _ = try draw(&ed, &g, testing.allocator);
+    for (0..3) |y| {
+        try testing.expect(g.at(4 + 79, @intCast(y)).style.attrs.reverse);
+        try testing.expect(!g.at(4 + 78, @intCast(y)).style.attrs.reverse);
+    }
+
+    ed.cursor.pos = 99;
+    g.clear();
+    _ = try draw(&ed, &g, testing.allocator);
+    try testing.expectEqual(@as(usize, 14), ed.left);
+    try testing.expect(g.at(4 + 79 - 14, 0).style.attrs.reverse);
 }
 
 test "matching bracket is drawn bold and underlined" {

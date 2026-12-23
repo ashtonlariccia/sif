@@ -159,6 +159,8 @@ pub const Editor = struct {
     picker: ?Picker = null,
     /// The last picker's session, so results meant for a closed one are dropped.
     picker_session: u64 = 0,
+    /// `<Space>|` shows the ruler.
+    ruler: bool = false,
     /// Running language servers, at most one per language, kept until exit.
     clients: std.ArrayList(Client) = .empty,
     /// Whether opening a file starts its language server. Set by main;
@@ -985,6 +987,7 @@ pub const Editor = struct {
                     else => return ed.setMessage(true, "{s}", .{@errorName(err)}),
                 };
             },
+            .ruler => ed.ruler = !ed.ruler,
             .definition => try ed.ask(.definition),
             .hover => try ed.ask(.hover),
             .diagnostic => |d| try ed.jumpDiagnostic(d.next, d.count),

@@ -77,6 +77,7 @@ The list below is a starting draft of common vim commands, all unchecked. Check 
 
 ## Sif-specific (Helix-borrowed UI, leader = Space)
 - [x] `<Space>f` file picker: opens in the current file's directory; type to filter, `<C-n>`/`<C-p>`, `<C-j>`/`<C-k>` or Up/Down to move, Enter opens a file or goes into a directory (Space too while the query is empty), Left goes up a directory, Esc closes; Space alone does nothing
+- [x] `<Space>|` toggles a ruler on display column 80, the full height of the text area; off at start
 - [x] `gd` go-to-definition (LSP)
 - [x] `K` hover (LSP)
 - [x] `]d` `[d` next / previous diagnostic (LSP), with a count; no wrapping

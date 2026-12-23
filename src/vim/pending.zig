@@ -80,6 +80,8 @@ pub const Command = union(enum) {
     surround_add: struct { target: Target, args: motions.Args, ch: u8 },
     /// `<Space>f`.
     picker,
+    /// `<Space>|`: the ruler at column 80.
+    ruler,
     /// `gd`: the language server's definition of the symbol at the cursor.
     definition,
     /// `K`: the language server's hover text for it.
@@ -343,7 +345,11 @@ pub const Pending = struct {
             },
             ' ' => {
                 p.* = .{};
-                return if (c == 'f') .picker else null;
+                return switch (c) {
+                    'f' => .picker,
+                    '|' => .ruler,
+                    else => null,
+                };
             },
             '[', ']' => {
                 const count = p.count orelse 1;
@@ -577,6 +583,7 @@ test "character arguments, objects and prefixes" {
     try testing.expectEqual(Insert.gi, feedAll(&p, "gi").?.insert);
     try testing.expect(!feedAll(&p, "gJ").?.join.spaces);
     try testing.expectEqual(Command.picker, feedAll(&p, " f").?);
+    try testing.expectEqual(Command.ruler, feedAll(&p, " |").?);
     try testing.expectEqual(@as(?Command, null), feedAll(&p, " x"));
     try testing.expect(p.isEmpty());
 }
