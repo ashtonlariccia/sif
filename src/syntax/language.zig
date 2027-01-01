@@ -745,7 +745,7 @@ test "every curated language loads, and its queries compile against its grammar"
     var diag: Diagnostic = .{};
     var ls = try Languages.init(gpa, testing.io, &.{"runtime"}, null, &diag);
     defer ls.deinit(gpa);
-    try testing.expectEqual(@as(usize, 23), ls.infos.len);
+    try testing.expectEqual(@as(usize, 24), ls.infos.len);
     for (ls.infos, 0..) |info, i| {
         const l = switch (try ls.get(gpa, testing.io, i)) {
             .ready => |l| l,

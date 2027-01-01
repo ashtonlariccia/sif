@@ -1,0 +1,49 @@
+network.hostname = "h"
+system.timezone = "UTC";
+# <- variable.other.member
+#                 ^ string
+
+network.hostname =
+boot.loaderTimeout = 3;
+# <- variable.other.member
+#                    ^ constant.numeric
+
+users.
+kernel.params = [ "quiet" ];
+# <- variable.other.member
+#                 ^ string
+
+system.packages = [ git,
+boot.loaderTimeout = 3;
+# <- variable.other.member
+#                    ^ constant.numeric
+
+network.hostname = "unterminated;
+system.timezone = "UTC";
+# <- variable.other.member
+#                 ^ string
+
+system.packages = [ vim [ use ./f
+kernel.params = [ "quiet" ];
+# <- variable.other.member
+#                 ^ string
+
+users.a = { shell = zsh;
+kernel.params = [ "quiet" ];
+# <- variable.other.member
+#                 ^ string
+
+use [ ./a.scx
+network.hostname = "h";
+# <- variable.other.member
+#                  ^ string
+
+users.a.shell = zsh [ +x ];
+kernel.params = [ "quiet" ];
+# <- variable.other.member
+#                 ^ string
+
+x = [ ripgrep [ debug ] ];
+kernel.params = [ "quiet" ];
+# <- variable.other.member
+#                 ^ string

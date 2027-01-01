@@ -1,0 +1,1161 @@
+================================================================================
+valid 1
+================================================================================
+
+# config.scx
+
+vars.myUser = "ashton";
+use [ 
+    ./services.scx,
+    ./firewall.scx,
+    ./hardware.scx,
+    ./disk.scx,
+    ./boot.scx
+];
+
+# System & Packages
+
+network.hostname = "scorpion";
+
+system.timezone = "America/New_York";
+
+inputs.my-packages = {
+    url = "github:ashtonlariccia/my-packages"; # my-tool
+    key = "..."; # public key, safe to commit
+    # authFile = "..." # for private repos
+};
+
+system.packages = [
+    git, fastfetch,
+    ripgrep [ +debug, +pcre ],
+    vim [ use ./flags.scx : vim ],
+    my-packages.my-tool
+];
+
+# User & Environment
+programs.doas.active = true;
+users.$myUser = {
+    canLogin = true; # default, not needed
+    groups = [ "wheel" ]; # can use doas
+    shell = zsh;
+    openssh.keys = [ "ssh-ed25519 AAAA..." ];
+};
+users.guest = { }; # Normal user with defaults
+
+# Optional remote repository for sysconfig backups
+config.remote = "git@github.com:ashtonlariccia/myScorpion.git";
+
+system.edition = { # Generally the user does not touch this block
+    kind = "minimal"; # minimal, desktop
+    libc = "musl"; # musl, glibc
+};
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (comment)
+  (setting
+    (path
+      (name)
+      (name))
+    (string
+      (string_content)))
+  (use_statement
+    (file_path)
+    (file_path)
+    (file_path)
+    (file_path)
+    (file_path))
+  (comment)
+  (setting
+    (path
+      (name)
+      (name))
+    (string
+      (string_content)))
+  (setting
+    (path
+      (name)
+      (name))
+    (string
+      (string_content)))
+  (setting
+    (path
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))
+      (comment)
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))
+      (comment)
+      (comment)))
+  (setting
+    (path
+      (name)
+      (name))
+    (list
+      (reference
+        (name))
+      (reference
+        (name))
+      (package
+        (reference
+          (name))
+        (flags
+          (flag
+            (sign)
+            (name))
+          (flag
+            (sign)
+            (name))))
+      (package
+        (reference
+          (name))
+        (flags
+          (lookup
+            (file_path)
+            (path
+              (name)))))
+      (reference
+        (name)
+        (name))))
+  (comment)
+  (setting
+    (path
+      (name)
+      (name)
+      (name))
+    (boolean))
+  (setting
+    (path
+      (name)
+      (variable))
+    (block
+      (setting
+        (path
+          (name))
+        (boolean))
+      (comment)
+      (setting
+        (path
+          (name))
+        (list
+          (string
+            (string_content))))
+      (comment)
+      (setting
+        (path
+          (name))
+        (reference
+          (name)))
+      (setting
+        (path
+          (name)
+          (name))
+        (list
+          (string
+            (string_content))))))
+  (setting
+    (path
+      (name)
+      (name))
+    (block))
+  (comment)
+  (comment)
+  (setting
+    (path
+      (name)
+      (name))
+    (string
+      (string_content)))
+  (setting
+    (path
+      (name)
+      (name))
+    (block
+      (comment)
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))
+      (comment)
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))
+      (comment))))
+
+================================================================================
+valid 2
+================================================================================
+
+# services.scx
+
+services.openssh = {
+    autostart = true;
+    ports = [ 2222 ];
+    passwordAuth = false; # also works under rawOptions (PasswordAuthentication)
+    allowedUsers = [ $myUser ];
+    rawOptions = { X11Forwarding = false; }; # SSH's own options
+};
+
+services.nginx = {
+    autostart = false;
+    sites."example.com".root = "/srv/www";
+};
+
+# Custom Services
+dinit.service.my-bot = {
+    autostart = true;
+    exec = "/opt/my-bot/run";
+    asUser = tmp.user.bot; # exists only while my-bot runs
+    waitFor = [ network.online, services.openssh ];
+    restartIf = "failure";
+    environment.LOG_LEVEL = "info";
+};
+
+dinit.service.backup = {
+    exec = "/opt/backup.sh";
+    asUser = "root";
+    trigger = {
+        every = "day";  # hour, day, sunday, month
+        at = [ "03:00" ];
+        catchUp = true;
+    };
+};
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (comment)
+  (setting
+    (path
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (boolean))
+      (setting
+        (path
+          (name))
+        (list
+          (number)))
+      (setting
+        (path
+          (name))
+        (boolean))
+      (comment)
+      (setting
+        (path
+          (name))
+        (list
+          (variable)))
+      (setting
+        (path
+          (name))
+        (block
+          (setting
+            (path
+              (name))
+            (boolean))))
+      (comment)))
+  (setting
+    (path
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (boolean))
+      (setting
+        (path
+          (name)
+          (string
+            (string_content))
+          (name))
+        (string
+          (string_content)))))
+  (comment)
+  (setting
+    (path
+      (name)
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (boolean))
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))
+      (setting
+        (path
+          (name))
+        (reference
+          (name)
+          (name)
+          (name)))
+      (comment)
+      (setting
+        (path
+          (name))
+        (list
+          (reference
+            (name)
+            (name))
+          (reference
+            (name)
+            (name))))
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))
+      (setting
+        (path
+          (name)
+          (name))
+        (string
+          (string_content)))))
+  (setting
+    (path
+      (name)
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))
+      (setting
+        (path
+          (name))
+        (block
+          (setting
+            (path
+              (name))
+            (string
+              (string_content)))
+          (comment)
+          (setting
+            (path
+              (name))
+            (list
+              (string
+                (string_content))))
+          (setting
+            (path
+              (name))
+            (boolean)))))))
+
+================================================================================
+valid 3
+================================================================================
+
+# firewall.scx
+
+network.firewall = {
+    active = true;
+    defaultDeny = true;
+
+    allowedServices = [ services.nginx ];
+
+    allowedUDP = [ 51820 ]; # For ports that don't belong to a service
+    blocked = [ "203.0.113.1" ]; # Always takes precedent
+
+    from."192.168.1.0/24" = {
+        allowedServices = [ services.openssh ];
+    };
+};
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (comment)
+  (setting
+    (path
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (boolean))
+      (setting
+        (path
+          (name))
+        (boolean))
+      (setting
+        (path
+          (name))
+        (list
+          (reference
+            (name)
+            (name))))
+      (setting
+        (path
+          (name))
+        (list
+          (number)))
+      (comment)
+      (setting
+        (path
+          (name))
+        (list
+          (string
+            (string_content))))
+      (comment)
+      (setting
+        (path
+          (name)
+          (string
+            (string_content)))
+        (block
+          (setting
+            (path
+              (name))
+            (list
+              (reference
+                (name)
+                (name)))))))))
+
+================================================================================
+valid 4
+================================================================================
+
+# disk.scx
+
+disk.mounts."/data" = {
+    uuid = "2222-bbbb";
+    optional = true;  # still boots if it's unplugged
+};
+
+system.memorySwap = 50%;  # compressed swap, up to half your ram
+
+snapshots.system = {
+    beforeRebuild = true;
+    keep = 5;
+};
+
+snapshots.home = { # /home/*
+    trigger = {
+        every = "day";
+        at = [ "03:00" ];
+        catchUp = true;
+    };
+    keep = 7;
+};
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (comment)
+  (setting
+    (path
+      (name)
+      (name)
+      (string
+        (string_content)))
+    (block
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))
+      (setting
+        (path
+          (name))
+        (boolean))
+      (comment)))
+  (setting
+    (path
+      (name)
+      (name))
+    (number
+      (unit)))
+  (comment)
+  (setting
+    (path
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (boolean))
+      (setting
+        (path
+          (name))
+        (number))))
+  (setting
+    (path
+      (name)
+      (name))
+    (block
+      (comment)
+      (setting
+        (path
+          (name))
+        (block
+          (setting
+            (path
+              (name))
+            (string
+              (string_content)))
+          (setting
+            (path
+              (name))
+            (list
+              (string
+                (string_content))))
+          (setting
+            (path
+              (name))
+            (boolean))))
+      (setting
+        (path
+          (name))
+        (number)))))
+
+================================================================================
+valid 5
+================================================================================
+
+# hardware.scx: written by the installation
+
+disk.system = {
+    uuid = "1111-aaaa";
+    encrypted = true;
+};
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (comment)
+  (setting
+    (path
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))
+      (setting
+        (path
+          (name))
+        (boolean)))))
+
+================================================================================
+valid 6
+================================================================================
+
+# boot.scx
+
+boot.loaderTimeout = 3;
+
+kernel = {
+    package = linux-zen; # whatever linux names it
+    params = [ "quiet", "nvidia-drm.modeset=1" ];
+    modules = [ "kvm-intel" ];
+    blockedModules = [ "nouveau" ];
+    sysctl."vm.swappiness" = 100;
+};
+
+snapshots.boot = {
+    keep = 7;
+    deleteAfter = 14d;
+};
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (comment)
+  (setting
+    (path
+      (name)
+      (name))
+    (number))
+  (setting
+    (path
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (reference
+          (name)))
+      (comment)
+      (setting
+        (path
+          (name))
+        (list
+          (string
+            (string_content))
+          (string
+            (string_content))))
+      (setting
+        (path
+          (name))
+        (list
+          (string
+            (string_content))))
+      (setting
+        (path
+          (name))
+        (list
+          (string
+            (string_content))))
+      (setting
+        (path
+          (name)
+          (string
+            (string_content)))
+        (number))))
+  (setting
+    (path
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (number))
+      (setting
+        (path
+          (name))
+        (number
+          (unit))))))
+
+================================================================================
+valid 7
+================================================================================
+
+# flags.scx
+
+vim = [ +python, -x11 ];
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (comment)
+  (setting
+    (path
+      (name))
+    (list
+      (flag
+        (sign)
+        (name))
+      (flag
+        (sign)
+        (name)))))
+
+================================================================================
+valid 8
+================================================================================
+
+# block and path forms are the same; nodes merge
+users.a = { };
+users.a.shell = zsh;
+users.b = { groups = [ "wheel", "a", ]; };   # a user's own group; one trailing comma
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (comment)
+  (setting
+    (path
+      (name)
+      (name))
+    (block))
+  (setting
+    (path
+      (name)
+      (name)
+      (name))
+    (reference
+      (name)))
+  (setting
+    (path
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (list
+          (string
+            (string_content))
+          (string
+            (string_content))))))
+  (comment))
+
+================================================================================
+valid 9
+================================================================================
+
+# lists join, within a file too
+system.packages = [ git ];
+system.packages = [ ];
+system.packages = [ fastfetch ];
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (comment)
+  (setting
+    (path
+      (name)
+      (name))
+    (list
+      (reference
+        (name))))
+  (setting
+    (path
+      (name)
+      (name))
+    (list))
+  (setting
+    (path
+      (name)
+      (name))
+    (list
+      (reference
+        (name)))))
+
+================================================================================
+valid 10
+================================================================================
+
+#-
+block comment
+#-----  ordinary text inside the block comment
+-#
+#----- an ordinary line comment
+network.hostname = "h"; # trailing comment
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (block_comment)
+  (comment)
+  (setting
+    (path
+      (name)
+      (name))
+    (string
+      (string_content)))
+  (comment))
+
+================================================================================
+valid 11
+================================================================================
+
+# variables, escapes, quoted packages, negative numbers
+vars.myUser = "ashton";
+users.$myUser = { };
+network.hostname = "$myUser-box";
+config.remote = "say \"hi\" \\ \$5";
+kernel.sysctl."$myUser.x" = 1;
+kernel.sysctl."kernel.perf_event_paranoid" = -1;
+inputs.r = { url = "github:a/b"; key = "k"; };
+system.packages = [ "7zip" [ -gui ], r."python3.12" ];
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (comment)
+  (setting
+    (path
+      (name)
+      (name))
+    (string
+      (string_content)))
+  (setting
+    (path
+      (name)
+      (variable))
+    (block))
+  (setting
+    (path
+      (name)
+      (name))
+    (string
+      (interpolation)
+      (string_content)))
+  (setting
+    (path
+      (name)
+      (name))
+    (string
+      (string_content)
+      (escape_sequence)
+      (string_content)
+      (escape_sequence)
+      (string_content)
+      (escape_sequence)
+      (string_content)
+      (escape_sequence)
+      (string_content)))
+  (setting
+    (path
+      (name)
+      (name)
+      (string
+        (interpolation)
+        (string_content)))
+    (number))
+  (setting
+    (path
+      (name)
+      (name)
+      (string
+        (string_content)))
+    (number))
+  (setting
+    (path
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))))
+  (setting
+    (path
+      (name)
+      (name))
+    (list
+      (package
+        (string
+          (string_content))
+        (flags
+          (flag
+            (sign)
+            (name))))
+      (reference
+        (name)
+        (string
+          (string_content))))))
+
+================================================================================
+valid 12
+================================================================================
+
+# services and triggers
+services.openssh.autostart = true;
+dinit.service.a = {
+    asUser = "root";
+    exec = "/bin/a";
+    waitFor = [ services.openssh, dinit.service.b ];
+};
+dinit.service.b = { asUser = tmp.user.b; trigger = { every = "hour"; }; };
+dinit.service.c = {
+    asUser = "root";
+    restartIf = "always";
+    trigger = { every = "sunday"; at = [ "04:00" ]; };
+};
+dinit.service.d = {
+    asUser = "root";
+    trigger = { every = "month"; at = [ "00:00", "23:59" ]; };
+};
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (comment)
+  (setting
+    (path
+      (name)
+      (name)
+      (name))
+    (boolean))
+  (setting
+    (path
+      (name)
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))
+      (setting
+        (path
+          (name))
+        (list
+          (reference
+            (name)
+            (name))
+          (reference
+            (name)
+            (name)
+            (name))))))
+  (setting
+    (path
+      (name)
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (reference
+          (name)
+          (name)
+          (name)))
+      (setting
+        (path
+          (name))
+        (block
+          (setting
+            (path
+              (name))
+            (string
+              (string_content)))))))
+  (setting
+    (path
+      (name)
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))
+      (setting
+        (path
+          (name))
+        (block
+          (setting
+            (path
+              (name))
+            (string
+              (string_content)))
+          (setting
+            (path
+              (name))
+            (list
+              (string
+                (string_content))))))))
+  (setting
+    (path
+      (name)
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (string
+          (string_content)))
+      (setting
+        (path
+          (name))
+        (block
+          (setting
+            (path
+              (name))
+            (string
+              (string_content)))
+          (setting
+            (path
+              (name))
+            (list
+              (string
+                (string_content))
+              (string
+                (string_content)))))))))
+
+================================================================================
+valid 13
+================================================================================
+
+# sizes, ranges, root's own settings
+system.memorySwap = 4GB;
+services.openssh.ports = [ 1, 65535 ];
+boot.loaderTimeout = 1;
+snapshots.boot = { keep = 1; deleteAfter = 1w; };
+kernel.sysctl."vm.x" = -100;
+users.root = { shell = zsh; openssh.keys = [ "ssh-ed25519 AAAA..." ]; };
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (comment)
+  (setting
+    (path
+      (name)
+      (name))
+    (number
+      (unit)))
+  (setting
+    (path
+      (name)
+      (name)
+      (name))
+    (list
+      (number)
+      (number)))
+  (setting
+    (path
+      (name)
+      (name))
+    (number))
+  (setting
+    (path
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (number))
+      (setting
+        (path
+          (name))
+        (number
+          (unit)))))
+  (setting
+    (path
+      (name)
+      (name)
+      (string
+        (string_content)))
+    (number))
+  (setting
+    (path
+      (name)
+      (name))
+    (block
+      (setting
+        (path
+          (name))
+        (reference
+          (name)))
+      (setting
+        (path
+          (name)
+          (name))
+        (list
+          (string
+            (string_content)))))))
+
+================================================================================
+valid 14
+================================================================================
+
+system.packages = [ git, use "./my flags.scx" : extra, vim [ use "./my flags.scx" : editors.vim ] ];
+kernel.params = use "./my flags.scx" : boot.params;
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (setting
+    (path
+      (name)
+      (name))
+    (list
+      (reference
+        (name))
+      (lookup
+        (string
+          (string_content))
+        (path
+          (name)))
+      (package
+        (reference
+          (name))
+        (flags
+          (lookup
+            (string
+              (string_content))
+            (path
+              (name)
+              (name)))))))
+  (setting
+    (path
+      (name)
+      (name))
+    (lookup
+      (string
+        (string_content))
+      (path
+        (name)
+        (name)))))
+
+================================================================================
+valid 15
+================================================================================
+
+# my flags.scx
+editors.vim = [ +python ];
+extra = [ zsh ];
+boot.params = [ "quiet" ];
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (comment)
+  (setting
+    (path
+      (name)
+      (name))
+    (list
+      (flag
+        (sign)
+        (name))))
+  (setting
+    (path
+      (name))
+    (list
+      (reference
+        (name))))
+  (setting
+    (path
+      (name)
+      (name))
+    (list
+      (string
+        (string_content)))))

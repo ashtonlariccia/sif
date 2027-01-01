@@ -1,0 +1,36 @@
+use [ ./services.scx ];
+# <- keyword
+#     ^ string.special.path
+users.$myUser = { shell = zsh; };
+# <- variable.other.member
+#     ^ variable
+#             ^ operator
+#                 ^ variable.other.member
+#                         ^ constant
+system.packages = [ ripgrep [ +debug ], "7zip", vim [ use ./flags.scx : vim ] ];
+#                             ^ operator
+#                              ^ attribute
+#                                       ^ string
+#                                                     ^ keyword
+#                                                                       ^ variable.other.member
+snapshots.boot.deleteAfter = 14d;
+#                            ^ constant.numeric
+#                              ^ type
+network.hostname = "$myUser-box\$";
+#                   ^ variable
+#                          ^ string
+#                              ^ constant.character.escape
+kernel.sysctl."vm.swappiness" = -1;
+#             ^ string
+#                               ^ constant.numeric
+programs.doas.active = true; # trailing comment
+#                      ^ constant.builtin.boolean
+#                            ^ comment
+#-
+users.x = { };
+#- not a marker
+-#
+# <- comment
+#----- an ordinary comment
+network.hostname = "h";
+# <- variable.other.member

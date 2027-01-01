@@ -16,9 +16,14 @@
         "markdown" "markdown-inline" "lua" "go" "javascript" "typescript"
         "html" "css" "sql" "kdl" "ini" "ghostty"
       ];
-      grammars = pkgs.runCommand "sif-grammars" { } (pkgs.lib.concatMapStringsSep "\n" (n:
+      grammars = pkgs.runCommandCC "sif-grammars" { } (pkgs.lib.concatMapStringsSep "\n" (n:
         let g = pkgs.helix.tree-sitter-grammars."tree-sitter-${n}";
-        in "install -D ${g}/parser $out/${g.language}.so") grammarNames);
+        in "install -D ${g}/parser $out/${g.language}.so") grammarNames + ''
+
+        # SCX's grammar is ours, in grammars/scx, with its generated parser.
+        src=${./grammars/scx/src}
+        $CC -shared -fPIC -O2 -I$src -o $out/scx.so $src/parser.c $src/scanner.c
+      '');
     in {
       packages.${system}.default = pkgs.stdenv.mkDerivation {
         pname = "sif";

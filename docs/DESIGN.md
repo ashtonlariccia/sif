@@ -28,6 +28,7 @@ runtime/
   languages.toml      Helix's entries for the curated languages (MPL-2.0)
   themes/             Helix themes; catppuccin_mocha is the default
   grammars/           dev-only: locally built parser .so files (git-ignored)
+grammars/scx/         SCX's tree-sitter grammar (docs/scx-spec.md), ours, with its generated parser
 ```
 
 ## 1. Text buffer — piece table
@@ -84,7 +85,7 @@ The main thread sends work to a worker as a message, never as a shared pointer. 
   `zig build` installs `runtime/` (grammars included) to `zig-out/share/sif/runtime`, so development builds find it the same way.
 - **languages.toml** is read from every runtime directory, from the last to the first, then from the config directory (§7). Each file's keys replace those of the entry with the same name, and new names add languages. A broken languages.toml is reported in the message line, and sif starts with no languages.
 - **Writing a language:** build its grammar with the `tree-sitter` CLI (`tree-sitter build -o ~/.local/share/sif/runtime/grammars/<name>.so`), put its queries in `queries/<name>/` there, and add a `[[language]]` entry to a languages.toml there. `:e` with no file name re-reads every languages.toml, unloads every grammar and query, stops the language servers and reopens the file, so a rebuilt grammar or an edited query shows without restarting. A languages.toml that fails to read leaves everything as it was. A query that fails to compile is reported with the text where it fails.
-- **Curated grammars:** the Nix package installs only the languages on the list below, built by nixpkgs at the revisions Helix pins (`helix.tree-sitter-grammars`), so they match both libtree-sitter and the Helix queries. The latest grammars rename nodes the queries use. To add a language, add it to the list in `flake.nix`.
+- **Curated grammars:** the Nix package installs only the languages on the list below, built by nixpkgs at the revisions Helix pins (`helix.tree-sitter-grammars`), so they match both libtree-sitter and the Helix queries. The latest grammars rename nodes the queries use. To add a language, add it to the list in `flake.nix`. SCX is the exception: its grammar is ours, in `grammars/scx`, regenerated with `tree-sitter generate --js-runtime native` and tested with `tree-sitter test` there; `flake.nix` compiles it, and its queries in `runtime/queries/scx/` are sif's own.
   - Initial list (Ashton to edit): zig, rust, c, cpp, nix, bash, python, json, toml, yaml, markdown, lua, go, javascript, typescript, html, css, sql.
 - **Highlighting** keeps the full syntax tree for the whole file and runs the highlight query only on the visible byte range. A jump of any size (`G`, `gg`, `/`, go-to-definition) therefore re-runs one query on about one screen of text, so there's no added delay. Edits re-parse incrementally.
   - Deferred optimization: after an edit, re-run the highlight query only on `ts_tree_get_changed_ranges` and keep the other visible styles. Estimated to cut typing from about 0.9 ms to 0.5 ms per key on a 100 KB file. Do it if M6's per-key work pushes typing over 1 ms.

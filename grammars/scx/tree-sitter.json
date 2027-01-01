@@ -1,0 +1,16 @@
+{
+  "grammars": [
+    {
+      "name": "scx",
+      "camelcase": "Scx",
+      "scope": "source.scx",
+      "path": ".",
+      "file-types": ["scx"],
+      "highlights": "../../runtime/queries/scx/highlights.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.3.0",
+    "description": "SCX, the configuration language of Scorpion"
+  }
+}

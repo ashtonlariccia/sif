@@ -18,6 +18,8 @@ nixd = { command = "nixd" }
 pylsp = { command = "pylsp" }
 ruff = { command = "ruff", args = ["server"] }
 rust-analyzer = { command = "rust-analyzer" }
+# sif: SCX's server, from Scorpion (docs/scx-spec.md).
+scx-lsp = { command = "scx-lsp" }
 superhtml = { command = "superhtml", args = ["lsp"] }
 taplo = { command = "taplo", args = ["lsp", "stdio"] }
 tombi = { command = "tombi", args = ["lsp"] }
@@ -379,3 +381,13 @@ scope = "source.ghostty"
 file-types = [{ glob = "ghostty/config" }, "ghostty"]
 comment-tokens = "#"
 indent = { tab-width = 2, unit = "  " }
+
+# sif: SCX, Scorpion's configuration language (docs/scx-spec.md). Its grammar
+# is in grammars/scx.
+[[language]]
+name = "scx"
+scope = "source.scx"
+file-types = ["scx"]
+comment-token = "#"
+language-servers = [ "scx-lsp" ]
+indent = { tab-width = 4, unit = "    " }
